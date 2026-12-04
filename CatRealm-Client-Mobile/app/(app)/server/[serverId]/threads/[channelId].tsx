@@ -122,6 +122,13 @@ export default function ThreadScreen() {
   );
   const isForumPost = parentChannel?.type === 'forum';
 
+  useEffect(() => {
+    if (!isForumPost || !threadId) return;
+    const markRead = () => { void createApi().post(`/api/threads/${threadId}/read`).catch(() => {}); };
+    markRead();
+    return markRead;
+  }, [isForumPost, threadId]);
+
   const selfUser = useAuthStore((s) => s.user);
   const authServerUrl = useAuthStore((s) => s.serverUrl);
   // Central accounts' auth URL is Central; realm uploads and emotes resolve against the realm.

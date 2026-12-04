@@ -40,6 +40,18 @@ beforeEach(() => {
 });
 
 describe('notification read reconciliation', () => {
+  it('discards legacy cached DM preview text during the V2 cutover', async () => {
+    localStorage.setItem('catrealm.notification-dm-previews.v1', JSON.stringify({ 'notice-1': 'old plaintext preview' }));
+    mocks.get.mockImplementation((url: string) => Promise.resolve({
+      data: url === '/api/notifications' ? [notification] : unreadSummary,
+    }));
+
+    await useNotificationStore.getState().refresh();
+
+    expect(localStorage.getItem('catrealm.notification-dm-previews.v1')).toBeNull();
+    expect(useNotificationStore.getState().items[0].localPreviewText).toBeNull();
+  });
+
   it('does not restore an unread DM from a refresh started before its read summary', async () => {
     let resolveOldItems!: (value: { data: CentralNotification[] }) => void;
     let resolveOldSummary!: (value: { data: CentralNotificationSummary }) => void;

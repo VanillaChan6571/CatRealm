@@ -22,7 +22,7 @@ function base64ToBytes(value:string){const clean=value.replace(/\s+/g,''); const
 const utf8 = utf8ToBytes;
 function concat(...parts:Uint8Array[]){const out=new Uint8Array(parts.reduce((s,p)=>s+p.length,0));let o=0;for(const p of parts){out.set(p,o);o+=p.length;}return out;}
 function deriveWrapKey(shared:Uint8Array, conversationId:string, keyVersion:number){const prk=hmac(SHA256, utf8(conversationId), shared); return hmac(SHA256, prk, concat(utf8(`catrealm:dm-wrap:v1:${keyVersion}`), new Uint8Array([1])));}
-export type DMKeyManifest={conversationId:string;participantUserIds?:string[];activeKeyVersion:number|null;upgradedAt:number|null;messageCount:number;devices:Array<{id:string;userId:string;dmPublicKey:string|null;notificationPublicKey:string|null;pushCapable:boolean;dmTrustState:string;trustedAt?:number|null;trustedByDeviceId?:string|null;keyShareBlocked?:boolean;hasWrappedKeyVersions:number[]}>};
+export type DMKeyManifest={conversationId:string;participantUserIds?:string[];activeKeyVersion:number|null;upgradedAt:number|null;messageCount:number;attachmentEncryptionV1Enabled?:boolean;devices:Array<{id:string;userId:string;dmPublicKey:string|null;notificationPublicKey:string|null;pushCapable:boolean;dmAttachmentE2eeV1?:boolean;dmTrustState:string;trustedAt?:number|null;trustedByDeviceId?:string|null;keyShareBlocked?:boolean;hasWrappedKeyVersions:number[]}>};
 export type DMKeyRecoveryRequest={id:string;conversationId:string;keyVersion:number;requesterUserId:string;requesterDeviceId:string;approverUserId:string;status:'pending'|'reviewing'|'approved'|'completed'|'denied'|'cancelled';mode?:'key-copy'|'survivor-trust';survivorProofReady?:boolean;requestedAt:number;reviewUntil:number|null;expiresAt:number};
 export function canRequestPeerKeyRecovery(manifest:DMKeyManifest,userId:string,deviceId:string):boolean{if(manifest.activeKeyVersion==null)return false; const version=manifest.activeKeyVersion; return manifest.devices.some(d=>d.id===deviceId&&d.userId===userId&&d.dmTrustState==='trusted'&&Boolean(d.dmPublicKey)&&!d.hasWrappedKeyVersions.includes(version))&&manifest.devices.some(d=>d.userId!==userId&&d.dmTrustState==='trusted'&&d.hasWrappedKeyVersions.includes(version));}
 // True when every device holding the active key is a hardened device whose
@@ -30,7 +30,7 @@ export function canRequestPeerKeyRecovery(manifest:DMKeyManifest,userId:string,d
 // is re-trusted (or re-proves), no matter how long we wait.
 export function areAllKeyHoldersBlocked(manifest:DMKeyManifest):boolean{if(manifest.activeKeyVersion==null)return false; const holders=manifest.devices.filter((d)=>d.hasWrappedKeyVersions.includes(manifest.activeKeyVersion!)); return holders.length>0&&holders.every((d)=>d.keyShareBlocked===true);}
 // Encryption state of a conversation from THIS device's point of view:
-// - 'pending': still on v1 — no active key yet (e.g. the other participant has
+// - 'pending': no active v2 key yet (e.g. the other participant has
 //   not set up a key-bearing device, so v2 can't activate).
 // - 'synced': v2 is active and this device holds a wrapped key for it.
 // - 'locked': v2 is active but this device has no key for it (needs approval /
@@ -55,9 +55,72 @@ async function unwrapSecret(wrapped:string,conversationId:string,keyVersion:numb
 export async function fetchDMKeyManifest(conversationId:string){return (await createAuthenticatedApi().get<DMKeyManifest>(`/api/dms/conversations/${conversationId}/key-manifest`)).data;}
 const lastBackgroundSyncAt = new Map<string, number>();
 const BACKGROUND_SYNC_GAP_MS = 30_000;
-export function scheduleTrustedDeviceKeySync(conversationId:string,keyVersion:number,secret:string){const userId=useAuthStore.getState().user?.id; if(!userId)return; const key=`${userId}:${conversationId}:${keyVersion}`; const now=Date.now(); if(now-(lastBackgroundSyncAt.get(key)??0)<BACKGROUND_SYNC_GAP_MS)return; lastBackgroundSyncAt.set(key,now); void syncTrustedDeviceKeysForConversation(conversationId,keyVersion,secret).catch(()=>{});}
-export async function ensureNewConversationSecret(conversationId:string){const userId=useAuthStore.getState().user?.id; if(!userId)throw new Error('No active account for DM key'); const deviceId=await registerCurrentDevice(); const m=await fetchDMKeyManifest(conversationId); if(m.activeKeyVersion!=null)return null; const targets=m.devices.filter(d=>d.dmTrustState==='trusted'&&d.dmPublicKey); if(!targets.length)return null; const participantUserIds=m.participantUserIds??[...new Set(m.devices.map(d=>d.userId))]; const readyUsers=new Set(targets.map(d=>d.userId)); if(!participantUserIds.every(u=>readyUsers.has(u)))return null; const secret=bytesToBase64(getRandomBytes(32)); const keyVersion=1; const wrappedKeys=await Promise.all(targets.map(async d=>({deviceId:d.id,wrappedConversationSecret:await wrapSecret(secret,d.dmPublicKey!,conversationId,keyVersion)}))); try{await createAuthenticatedApi().post(`/api/dms/conversations/${conversationId}/keys`,{sourceDeviceId:deviceId,keyVersion,wrappedKeys});}catch(err){const r=(err as {response?:{status?:number;data?:{code?:string}}})?.response; if(r?.status===409&&r?.data?.code==='DM_V2_PARTICIPANT_UNREADY')return null; throw err;} await save(conversationId,keyVersion,secret,userId,deviceId); return {secret,keyVersion};}
-export async function loadConversationSecretForCurrentDevice(conversationId:string,keyVersion:number,forceRefresh=false){const userId=useAuthStore.getState().user?.id; if(!userId)throw new Error('No active account for DM key'); const existing=forceRefresh?null:await getLocalConversationSecret(conversationId,keyVersion); if(existing){scheduleTrustedDeviceKeySync(conversationId,keyVersion,existing); return existing;} const deviceId=await registerCurrentDevice(); if(useAuthStore.getState().user?.id!==userId)throw new Error('Account changed'); const res=await createAuthenticatedApi().get<{keys:Array<{keyVersion:number;wrappedConversationSecret:string}>}>(`/api/dms/conversations/${conversationId}/keys/me`,{params:{deviceId}}); if(useAuthStore.getState().user?.id!==userId)throw new Error('Account changed'); const wrapped=res.data.keys.find(k=>k.keyVersion===keyVersion); if(!wrapped)return null; const secret=await unwrapSecret(wrapped.wrappedConversationSecret,conversationId,keyVersion); await save(conversationId,keyVersion,secret,userId,deviceId); scheduleTrustedDeviceKeySync(conversationId,keyVersion,secret); return secret;}
+export function scheduleTrustedDeviceKeySync(conversationId:string,keyVersion:number,secret:string){const userId=useAuthStore.getState().user?.id; if(!userId)return; const key=`${userId}:${conversationId}:${keyVersion}`; const now=Date.now(); if(now-(lastBackgroundSyncAt.get(key)??0)<BACKGROUND_SYNC_GAP_MS)return; lastBackgroundSyncAt.set(key,now); void syncTrustedDeviceKeysForConversation(conversationId,keyVersion,secret,userId).catch(()=>{});}
+export async function ensureNewConversationSecret(conversationId:string){
+  const session=captureAccountSession();
+  const userId=session.user?.id;
+  if(!userId)throw new Error('No active account for DM key');
+  const assertCurrent=()=>{if(!session.isCurrent())throw new Error('Account changed during DM key activation.');};
+  const deviceId=await registerCurrentDevice();
+  assertCurrent();
+  const manifest=await fetchDMKeyManifest(conversationId);
+  assertCurrent();
+  if(manifest.activeKeyVersion!=null)return null;
+  const targets=manifest.devices.filter(d=>d.dmTrustState==='trusted'&&d.dmPublicKey);
+  if(!targets.length)return null;
+  const participantUserIds=manifest.participantUserIds??[...new Set(manifest.devices.map(d=>d.userId))];
+  const readyUsers=new Set(targets.map(d=>d.userId));
+  if(!participantUserIds.every(u=>readyUsers.has(u)))return null;
+  const secret=bytesToBase64(getRandomBytes(32));
+  const keyVersion=1;
+  const wrappedKeys=await Promise.all(targets.map(async d=>({deviceId:d.id,wrappedConversationSecret:await wrapSecret(secret,d.dmPublicKey!,conversationId,keyVersion)})));
+  assertCurrent();
+  try{
+    await createAuthenticatedApi().post(`/api/dms/conversations/${conversationId}/keys`,{sourceDeviceId:deviceId,keyVersion,wrappedKeys});
+  }catch(err){
+    assertCurrent();
+    const response=(err as {response?:{status?:number;data?:{code?:string}}})?.response;
+    if(response?.status===409&&response.data?.code==='DM_V2_PARTICIPANT_UNREADY')return null;
+    if(response?.status===409&&response.data?.code==='DM_KEY_ALREADY_ACTIVE'){
+      // Another participant activated a different secret first. Only use the
+      // winner's server-held envelope, never the losing locally generated key.
+      const latest=await fetchDMKeyManifest(conversationId);
+      assertCurrent();
+      if(latest.activeKeyVersion==null)throw err;
+      const winner=await loadConversationSecretForCurrentDevice(conversationId,latest.activeKeyVersion,true);
+      assertCurrent();
+      if(!winner)throw new Error('This device does not have the active DM key yet. Approve this device or recover the key in this chat.');
+      return {secret:winner,keyVersion:latest.activeKeyVersion};
+    }
+    throw err;
+  }
+  assertCurrent();
+  await save(conversationId,keyVersion,secret,userId,deviceId);
+  assertCurrent();
+  return {secret,keyVersion};
+}
+export async function loadConversationSecretForCurrentDevice(conversationId:string,keyVersion:number,forceRefresh=false){
+  const session=captureAccountSession();
+  const userId=session.user?.id;
+  if(!userId)throw new Error('No active account for DM key');
+  const assertCurrent=()=>{if(!session.isCurrent())throw new Error('Account changed during DM key retrieval.');};
+  const existing=forceRefresh?null:await getLocalConversationSecret(conversationId,keyVersion);
+  assertCurrent();
+  if(existing){scheduleTrustedDeviceKeySync(conversationId,keyVersion,existing); return existing;}
+  const deviceId=await registerCurrentDevice();
+  assertCurrent();
+  const res=await createAuthenticatedApi().get<{keys:Array<{keyVersion:number;wrappedConversationSecret:string}>}>(
+    `/api/dms/conversations/${conversationId}/keys/me`,{params:{deviceId}});
+  assertCurrent();
+  const wrapped=res.data.keys.find(k=>k.keyVersion===keyVersion);
+  if(!wrapped)return null;
+  const secret=await unwrapSecret(wrapped.wrappedConversationSecret,conversationId,keyVersion);
+  assertCurrent();
+  await save(conversationId,keyVersion,secret,userId,deviceId);
+  assertCurrent();
+  if(!forceRefresh)scheduleTrustedDeviceKeySync(conversationId,keyVersion,secret);
+  return secret;
+}
 export async function retryCurrentDeviceDMKey(conversationId:string){const manifest=await fetchDMKeyManifest(conversationId); if(manifest.activeKeyVersion==null)return null; const deviceId=await getLocalDeviceId(); if(!manifest.devices.some(d=>d.id===deviceId&&d.hasWrappedKeyVersions.includes(manifest.activeKeyVersion!)))return null; return loadConversationSecretForCurrentDevice(conversationId,manifest.activeKeyVersion,true);}
 
 async function backfillMissingTrustedDeviceKeys(manifest:DMKeyManifest,secret:string){
@@ -86,7 +149,19 @@ async function backfillMissingTrustedDeviceKeys(manifest:DMKeyManifest,secret:st
     throw error;
   }
 }
-export async function syncTrustedDeviceKeysForConversation(conversationId:string,keyVersion:number,secret:string){const manifest=await fetchDMKeyManifest(conversationId); if(manifest.activeKeyVersion!==keyVersion)return; await backfillMissingTrustedDeviceKeys(manifest,secret);}
+export async function syncTrustedDeviceKeysForConversation(conversationId:string,keyVersion:number,secret:string,expectedUserId?:string){
+  const session=captureAccountSession();
+  if(!session.user||(expectedUserId&&session.user.id!==expectedUserId))return;
+  const manifest=await fetchDMKeyManifest(conversationId);
+  if(!session.isCurrent())return;
+  if(manifest.activeKeyVersion!==keyVersion)return;
+  // A cached key may predate a Central restore. Never wrap it for another
+  // device until this device's active server envelope confirms the same key.
+  const activeSecret=await loadConversationSecretForCurrentDevice(conversationId,keyVersion,true);
+  if(!session.isCurrent())return;
+  if(!activeSecret||activeSecret!==secret)throw new Error('This device has a different DM key than Central. Keep its data and use key recovery.');
+  await backfillMissingTrustedDeviceKeys(manifest,activeSecret);
+}
 export async function shareDMKeyForRecovery(request:DMKeyRecoveryRequest){
   const session=captureAccountSession();
   const manifest=await fetchDMKeyManifest(request.conversationId);
@@ -96,7 +171,7 @@ export async function shareDMKeyForRecovery(request:DMKeyRecoveryRequest){
   const source=manifest.devices.find(d=>d.id===sourceDeviceId&&d.userId===request.approverUserId&&d.hasWrappedKeyVersions.includes(request.keyVersion));
   const target=manifest.devices.find(d=>d.id===request.requesterDeviceId&&d.userId===request.requesterUserId&&d.dmTrustState==='trusted'&&d.dmPublicKey);
   if(!source||!target)throw new Error('This device cannot share the requested DM key.');
-  const secret=await loadConversationSecretForCurrentDevice(request.conversationId,request.keyVersion);
+  const secret=await loadConversationSecretForCurrentDevice(request.conversationId,request.keyVersion,true);
   if(!secret)throw new Error('This device does not have the DM key.');
   const wrappedConversationSecret=await wrapSecret(secret,target.dmPublicKey!,request.conversationId,request.keyVersion);
   if(!session.isCurrent())throw new Error('Account changed.');
@@ -113,16 +188,20 @@ export async function syncKnownConversationKeys(){
     try{
       const manifest=await fetchDMKeyManifest(conversation.id);
       if(manifest.activeKeyVersion==null)continue;
-      const secret=await getLocalConversationSecret(conversation.id,manifest.activeKeyVersion);
-      if(secret)await backfillMissingTrustedDeviceKeys(manifest,secret);
+      const localSecret=await getLocalConversationSecret(conversation.id,manifest.activeKeyVersion);
+      if(!localSecret)continue;
+      const activeSecret=await loadConversationSecretForCurrentDevice(conversation.id,manifest.activeKeyVersion,true);
+      if(!session.isCurrent())return;
+      if(activeSecret===localSecret)await backfillMissingTrustedDeviceKeys(manifest,activeSecret);
     }catch{
       // Continue syncing the other conversations; a later pass can retry this one.
     }
   }
 }
-export async function getConversationSecretForSend(conversationId:string){await registerCurrentDevice(); const manifest=await fetchDMKeyManifest(conversationId); if(manifest.activeKeyVersion!=null){const secret=await loadConversationSecretForCurrentDevice(conversationId,manifest.activeKeyVersion); if(!secret) throw new Error('No v2 DM key available for this device');
+export async function getConversationSecretForSend(conversationId:string){const session=captureAccountSession(); const assertCurrent=()=>{if(!session.isCurrent())throw new Error('Account changed during DM send.');}; await registerCurrentDevice(); assertCurrent(); const manifest=await fetchDMKeyManifest(conversationId); assertCurrent(); if(manifest.activeKeyVersion!=null){const secret=await loadConversationSecretForCurrentDevice(conversationId,manifest.activeKeyVersion,true); assertCurrent(); if(!secret) throw new Error('This device does not have the active DM key yet. Approve this device or recover the key in this chat.');
   // Best-effort, like desktop: distributing keys to OTHER devices can 403 when
   // this device needs a fresh passkey/platform proof — that must never block
   // sending, since the sender already holds the secret.
   await backfillMissingTrustedDeviceKeys(manifest,secret).catch(()=>{});
-  return {secret,keyVersion:manifest.activeKeyVersion};} return ensureNewConversationSecret(conversationId);}
+  assertCurrent();
+  return {secret,keyVersion:manifest.activeKeyVersion};} const activated=await ensureNewConversationSecret(conversationId); assertCurrent(); return activated;}

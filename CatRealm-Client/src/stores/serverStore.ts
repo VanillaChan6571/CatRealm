@@ -13,8 +13,9 @@ import { useFriendStore } from './friendStore';
 import { connectSocket, disconnectSocket, getSocket, setActiveSocketUrl, updateSocketAuthToken } from '../lib/socket';
 import { setActiveServerGetter, setServerTokenRefresher } from '../lib/api';
 import {
-  saveServers, loadServers, clearServers, saveActiveServerUrl, loadActiveServerUrl,
+  saveServers, loadServers, saveActiveServerUrl, loadActiveServerUrl,
   saveServerLayout, loadServerLayout, saveServerFolders, loadServerFolders, decodeToken,
+  saveCentralServers, loadCentralServers,
 } from '../utils/token';
 import { AUTH_BASE, createAuthenticatedApi, refreshCentralSessionIfNeeded } from '../lib/authApi';
 import { resolveAvatarUrl } from '../utils/avatar';
@@ -969,6 +970,8 @@ export const useServerStore = create<ServerState>((set, get) => ({
     saveServers(servers);
     saveServerLayout(serverLayout);
     saveServerFolders(serverFolders);
+    const auth = useAuthStore.getState();
+    if (auth.user?.accountType === 'central') saveCentralServers(auth.user.id, servers, serverLayout, serverFolders);
     scheduleServersSync(servers, serverLayout, serverFolders);
   },
 
@@ -988,8 +991,9 @@ export const useServerStore = create<ServerState>((set, get) => ({
           ? sessionId === currentSessionId : auth.token === authState.token);
     };
     const isCentralUser = authState.user?.accountType === 'central' && !!authState.token;
-    const localView = applyRealmPlatformView(isCentralUser ? [] : loadServers(),
-      loadServerLayout(), loadServerFolders());
+    const cachedCentral = isCentralUser && authState.user ? loadCentralServers(authState.user.id) : null;
+    const localView = applyRealmPlatformView(cachedCentral?.servers ?? (isCentralUser ? [] : loadServers()),
+      cachedCentral?.layout ?? loadServerLayout(), cachedCentral?.folders ?? loadServerFolders());
     const localServers = localView.servers;
     if (localServers.length > 0) {
       const storedLayout = localView.layout;
@@ -1008,6 +1012,7 @@ export const useServerStore = create<ServerState>((set, get) => ({
       const storedActive = loadActiveServerUrl();
       const lastActive = storedActive && localView.rename(storedActive);
       if (lastActive && localServers.some((s) => s.url === lastActive)
+        && get().activeServerUrl !== lastActive
         && !shouldDeferPassiveLocalNetworkRequest(lastActive)) {
         const isSecureContext = typeof window !== 'undefined' && window.location.protocol === 'https:';
         if (isSecureContext && lastActive.startsWith('http://')) {
@@ -1019,8 +1024,6 @@ export const useServerStore = create<ServerState>((set, get) => ({
     }
 
     if (authState.user?.accountType === 'central' && authState.syncKey && authState.token) {
-      // Never reuse cached local server list between different central accounts.
-      clearServers();
       void fetchServersFromAuth(authState.syncKey).then((remoteData) => {
         if (!isCurrent()) return;
         if (remoteData === null) {
@@ -1038,7 +1041,8 @@ export const useServerStore = create<ServerState>((set, get) => ({
         const { servers: remoteServers, layout, folders } = remoteView;
 
         if (remoteServers.length === 0) {
-          set({ servers: [], serverStatus: {}, serverLayout: [], serverFolders: [] });
+          get().reset();
+          saveCentralServers(authState.user!.id, [], [], []);
           return;
         }
 
@@ -1056,6 +1060,7 @@ export const useServerStore = create<ServerState>((set, get) => ({
           saveServers(freshServers);
           saveServerLayout(serverLayout);
           saveServerFolders(serverFolders);
+          saveCentralServers(authState.user!.id, freshServers, serverLayout, serverFolders);
           connectBackgroundServerSockets(freshServers, get().setServerStatus);
           freshServers.forEach((server) => {
             if (!shouldDeferPassiveLocalNetworkRequest(server.url)) void get().verifyRealmTrust(server.url);
@@ -1114,10 +1119,16 @@ export const useServerStore = create<ServerState>((set, get) => ({
     if (state.activeServerUrl === url) {
       const channelState = useChannelStore.getState();
       const channels = channelState.channels;
+      channels.forEach((ch) => channelState.resetCounts(ch.id));
+      const forumIds = new Set(channels.filter((ch) => ch.type === 'forum').map((ch) => ch.id));
+      useThreadStore.setState((threadState) => ({
+        forumPostsByChannel: Object.fromEntries(Object.entries(threadState.forumPostsByChannel).map(([id, posts]) => [
+          id, forumIds.has(id) ? posts.map((post) => ({ ...post, unread_count: 0 })) : posts,
+        ])),
+      }));
       await Promise.all(
         channels.map((ch) => channelState.setChannelPrefs(ch.id, { lastReadAt: now }))
       );
-      channels.forEach((ch) => channelState.resetCounts(ch.id));
       return;
     }
 

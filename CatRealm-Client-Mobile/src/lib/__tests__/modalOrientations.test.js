@@ -37,7 +37,7 @@ function modalDeclarations(path, text) {
       const orientations = expression && ts.isArrayLiteralExpression(expression)
         ? expression.elements.filter(ts.isStringLiteral).map((element) => element.text) : [];
       declarations.push({
-        location: `${relative(root, path)}:${source.getLineAndCharacterOfPosition(node.getStart(source)).line + 1}`,
+        location: `${relative(root, path).replace(/\\/g, '/')}:${source.getLineAndCharacterOfPosition(node.getStart(source)).line + 1}`,
         orientations,
       });
     }

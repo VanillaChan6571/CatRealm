@@ -74,7 +74,11 @@ export function attachRealmSocketRecovery(socket: Socket, options: RecoveryOptio
     clearTimer();
     options.setStatus(reason === 'io client disconnect' ? 'idle' : 'disconnected');
     if (reason === 'io server disconnect') {
-      schedule(() => { options.setStatus('reconnecting'); socket.connect(); }, 10_000);
+      if (socketTokenExpired(socket)) {
+        void recover();
+      } else {
+        schedule(() => { options.setStatus('reconnecting'); socket.connect(); }, 10_000);
+      }
     }
   };
   const onConnectError = (error: Error) => {

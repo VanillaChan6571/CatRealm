@@ -839,7 +839,7 @@ export function ChatSearchPanel({
         {/* DM note */}
         {isDMMode && (
           <div className="shrink-0 px-4 py-2 bg-bg-chat/50 border-b border-border/40 text-xs text-text-muted">
-            Messages are end-to-end encrypted — search runs on this device and can page in older history.
+            Search runs on this device and can page in older V2 history. V1 messages were deleted during the encryption migration.
           </div>
         )}
 

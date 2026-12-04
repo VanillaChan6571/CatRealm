@@ -1,6 +1,6 @@
 {
   "name": "catrealm-client-mobile",
-  "version": "1.9.7-mobile",
+  "version": "1.9.8-mobile",
   "private": true,
   "license": "AGPL-3.0-or-later",
   "description": "Official CatRealm mobile client (iOS + Android, Expo + React Native).",
@@ -121,7 +121,7 @@
       "^eld/extrasmall$": "<rootDir>/node_modules/eld/src/entries/static.extrasmall.js"
     },
     "transformIgnorePatterns": [
-      "/node_modules/(?!(.pnpm|react-native|@react-native|@react-native-community|expo|@expo|@expo-google-fonts|react-navigation|@react-navigation|@sentry/react-native|native-base|standard-navigation|eld))",
+      "/node_modules/(?!(.pnpm|react-native|@react-native|@react-native-community|expo|@expo|@expo-google-fonts|react-navigation|@react-navigation|@sentry/react-native|@stablelib|native-base|standard-navigation|eld))",
       "/node_modules/react-native-reanimated/plugin/",
       "/node_modules/@react-native/babel-preset/"
     ]

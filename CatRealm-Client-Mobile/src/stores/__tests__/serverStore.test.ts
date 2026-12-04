@@ -1,12 +1,13 @@
 jest.mock('@/stores/authStore', () => ({ useAuthStore: { getState: () => mockAuth } }));
 jest.mock('@/lib/api', () => ({ createAuthenticatedApi: () => mockApi, setActiveServerGetter: jest.fn(), confirmOrExpireCentralSession: jest.fn() }));
 jest.mock('@/lib/debugLog', () => ({ debugLog: jest.fn() }));
-jest.mock('@react-native-async-storage/async-storage', () => ({ multiSet: jest.fn(async () => {}), getItem: jest.fn(async () => null), setItem: jest.fn(async () => {}) }));
+jest.mock('@react-native-async-storage/async-storage', () => ({ multiSet: jest.fn(async () => {}), multiGet: jest.fn(async (keys: string[]) => keys.map((key) => [key, null])), getItem: jest.fn(async () => null), setItem: jest.fn(async () => {}), removeItem: jest.fn(async () => {}) }));
 jest.mock('@/lib/guardedServerSync', () => ({ syncGuardedServerList: (...args: unknown[]) => mockSync(...args), readServerList: jest.fn() }));
 
 import { cancelPendingServerSync, useServerStore } from '../serverStore';
 import { invalidateAccountSession } from '@/lib/accountSession';
 import type { MobileServer } from '../serverStore';
+import AsyncStorage from '@react-native-async-storage/async-storage';
 
 let mockAuth = { user: { id: 'A', accountType: 'central' }, token: 'token-A', syncKey: 'key-A' };
 const mockApi = { post: jest.fn(async () => ({})), get: jest.fn() };
@@ -22,6 +23,19 @@ beforeEach(() => {
   useServerStore.setState({ servers: [], rawSyncedServers: [{ name: 'Realm A', url: 'https://realm-A.invalid', token: 'secret-A' }], serverLayout: [], serverFolders: [] });
 });
 afterEach(() => { cancelPendingServerSync(); jest.useRealTimers(); });
+
+test('restores only the active account realm display cache', async () => {
+  const cached = [{ id: 'https://realm.invalid', url: 'https://realm.invalid', name: 'Realm', token: '', unread: 0, mention: 0 }];
+  jest.mocked(AsyncStorage.multiGet).mockImplementation(async (keys) => keys.map((key) => [key,
+    key === 'catrealm.mobile.servers.v1:A' ? JSON.stringify(cached) : null]));
+  await useServerStore.getState().hydrate('A');
+  expect(useServerStore.getState().servers).toEqual(cached);
+  mockAuth = { user: { id: 'B', accountType: 'central' }, token: 'token-B', syncKey: 'key-B' };
+  await useServerStore.getState().hydrate('A');
+  expect(useServerStore.getState().servers).toEqual(cached);
+  await useServerStore.getState().hydrate('B');
+  expect(useServerStore.getState().servers).toEqual([]);
+});
 
 test('a queued list from A is never encrypted or submitted as B', async () => {
   useServerStore.getState().reorderLayout([]);

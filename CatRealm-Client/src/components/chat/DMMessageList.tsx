@@ -147,6 +147,7 @@ export function DMMessageList({
             );
           }
           const isE2EEUpgrade = msg.systemType === 'dm_e2ee_upgraded';
+          const isV1HistoryDeleted = msg.systemType === 'dm_v1_history_deleted';
           return (
             <SystemMessageRow
               key={msg.id}
@@ -155,7 +156,7 @@ export function DMMessageList({
               systemData={msg.systemData ?? null}
               text={msg.text}
               timestampLabel={formatTime(msg.createdAt)}
-              icon={isE2EEUpgrade ? '🔒' : '🛠'}
+              icon={isE2EEUpgrade || isV1HistoryDeleted ? '🔒' : '🛠'}
               tone={isE2EEUpgrade ? 'success' : 'muted'}
               className="px-6 py-2"
             />

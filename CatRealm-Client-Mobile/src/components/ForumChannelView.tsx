@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { ActivityIndicator, Alert, FlatList, Image, StyleSheet, TextInput, View } from 'react-native';
-import { useRouter } from 'expo-router';
+import { useFocusEffect, useRouter } from 'expo-router';
 import { Check, ChevronDown, ChevronRight, ImageIcon, LayoutGrid, List, MessageSquare, Search, SlidersHorizontal } from 'lucide-react-native';
 import { useTranslation } from 'react-i18next';
 import { useTheme } from '@/theme';
@@ -14,6 +14,8 @@ import { createApi } from '@/lib/api';
 import { getSocket } from '@/lib/socket';
 import { formatMessageTimestamp } from '@/utils/formatTime';
 import type { Channel, ForumPost } from '@/types';
+import { useChannelStore } from '@/stores/channelStore';
+import { recountRealmUnread } from '@/lib/realmReadState';
 
 type SortMode = 'activity' | 'newest' | 'oldest';
 const SORT_MODES: SortMode[] = ['activity', 'newest', 'oldest'];
@@ -68,20 +70,29 @@ export function ForumChannelView({ channel, serverId, serverUrl, selfId, canCrea
   const load = useCallback(async () => {
     try {
       const res = await createApi().get<ForumPost[]>('/api/threads/forum', { params: { channelId: channel.id, archived: 1 } });
-      setPosts(Array.isArray(res.data) ? res.data : []);
+      const nextPosts = Array.isArray(res.data) ? res.data : [];
+      setPosts(nextPosts);
+      if (nextPosts.every((post) => typeof post.unread_count === 'number')) {
+        useChannelStore.setState((state) => ({
+          unreadByChannel: { ...state.unreadByChannel,
+            [channel.id]: nextPosts.reduce((sum, post) => sum + (post.unread_count ?? 0), 0) },
+        }));
+        if (serverUrl) recountRealmUnread(serverUrl);
+      }
     } catch {
       setPosts([]);
     } finally {
       setLoading(false);
     }
-  }, [channel.id]);
+  }, [channel.id, serverUrl]);
 
   useEffect(() => {
     setLoading(true);
     setSearch('');
     setShowArchived(false);
-    void load();
-  }, [load]);
+  }, [channel.id]);
+
+  useFocusEffect(useCallback(() => { void load(); }, [load]));
 
   // Deletions from other clients drop the card; pull-to-refresh covers new posts.
   useEffect(() => {
@@ -128,10 +139,23 @@ export function ForumChannelView({ channel, serverId, serverUrl, selfId, canCrea
     });
   };
 
+  const markPostRead = (post: ForumPost) => {
+    void createApi().post(`/api/threads/${post.id}/read`).then(() => {
+      setPosts((current) => current.map((item) => item.id === post.id ? { ...item, unread_count: 0 } : item));
+      useChannelStore.setState((state) => ({
+        unreadByChannel: { ...state.unreadByChannel,
+          [channel.id]: Math.max(0, (state.unreadByChannel[channel.id] ?? 0) - (post.unread_count ?? 0)) },
+      }));
+      if (serverUrl) recountRealmUnread(serverUrl);
+    }).catch(() => Alert.alert(t('common.error'), t('forum.actionFailed')));
+  };
+
   const handleLongPress = (post: ForumPost) => {
     const canDelete = canManage || post.created_by === selfId;
-    if (!canManage && !canDelete) return;
     const buttons: { text: string; style?: 'cancel' | 'destructive'; onPress?: () => void }[] = [];
+    if ((post.unread_count ?? 0) > 0) {
+      buttons.push({ text: t('forum.markRead', { defaultValue: 'Mark as Read' }), onPress: () => markPostRead(post) });
+    }
     if (canManage) {
       buttons.push({
         text: post.archived ? t('forum.unarchive') : t('forum.archive'),
@@ -160,6 +184,7 @@ export function ForumChannelView({ channel, serverId, serverUrl, selfId, canCrea
         ]),
       });
     }
+    if (buttons.length === 0) return;
     buttons.push({ text: t('common.cancel'), style: 'cancel' });
     Alert.alert(post.name, undefined, buttons);
   };
@@ -190,6 +215,7 @@ export function ForumChannelView({ channel, serverId, serverUrl, selfId, canCrea
         ) : null}
         <View style={{ flex: 1, minWidth: 0 }}>
           <Text variant="subtitle" style={styles.listTitle}>{post.name}</Text>
+          {(post.unread_count ?? 0) > 0 ? <Text variant="caption" color={theme.colors.accent}>{t('forum.unreadCount', { count: post.unread_count, defaultValue: '{{count}} unread' })}</Text> : null}
           {post.preview_content ? (
             <Text variant="bodySmall" color={theme.colors.text2} numberOfLines={2} style={styles.listPreview}>
               {post.preview_content}
@@ -230,6 +256,7 @@ export function ForumChannelView({ channel, serverId, serverUrl, selfId, canCrea
         </View>
         <View style={styles.galleryBody}>
           <Text variant="subtitle" numberOfLines={2} style={styles.galleryTitle}>{post.name}</Text>
+          {(post.unread_count ?? 0) > 0 ? <Text variant="caption" color={theme.colors.accent}>{t('forum.unreadCount', { count: post.unread_count, defaultValue: '{{count}} unread' })}</Text> : null}
           {post.preview_content ? (
             <Text variant="caption" color={theme.colors.text2} numberOfLines={2} style={{ flex: 1 }}>{post.preview_content}</Text>
           ) : <View style={{ flex: 1 }} />}

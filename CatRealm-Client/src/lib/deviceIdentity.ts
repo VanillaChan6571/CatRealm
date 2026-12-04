@@ -109,6 +109,7 @@ export function getLocalDeviceDescriptor() {
     browserName: platform === 'web' ? browserName() : null,
     dmPublicKey: bytesToBase64(x25519.getPublicKey(dmPrivateKey)),
     notificationPublicKey: bytesToBase64(x25519.getPublicKey(notificationPrivateKey)),
+    dmAttachmentE2eeV1: true,
   } as const;
 }
 

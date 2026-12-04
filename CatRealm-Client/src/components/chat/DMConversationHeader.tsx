@@ -74,7 +74,7 @@ export function DMConversationHeader({
     ? {
         Icon: LockOpenIcon,
         className: 'text-amber-400 border-amber-500/40 bg-amber-500/10 hover:bg-amber-500/20 hover:text-amber-300',
-        title: 'Not yet end-to-end encrypted — encryption turns on once you both have a set-up device. Messages are still protected in transit.',
+        title: 'End-to-end encryption is not active yet. New messages are paused until both participants have a set-up device.',
       }
     : encryptionState === 'locked'
       ? {
@@ -85,7 +85,7 @@ export function DMConversationHeader({
       : encryptionState === 'synced' ? {
           Icon: LockClosedIcon,
           className: 'text-emerald-400 border-emerald-500/40 bg-emerald-500/10 hover:bg-emerald-500/20 hover:text-emerald-300',
-          title: 'Messages are end-to-end encrypted.',
+          title: 'DM text uses V2 end-to-end encryption. Older V1 messages were deleted during the migration.',
         } : {
           Icon: LockClosedIcon,
           className: 'text-text-muted border-border bg-bg-elevated',

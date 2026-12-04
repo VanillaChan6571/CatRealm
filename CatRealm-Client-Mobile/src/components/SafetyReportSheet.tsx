@@ -3,7 +3,7 @@ import { ActivityIndicator, Alert, ScrollView, StyleSheet, TextInput, View } fro
 import { ShieldAlert } from 'lucide-react-native';
 import { authApi, createApi } from '@/lib/api';
 import type { MessageAttachment } from '@/types';
-import { reportableSafetyArtifacts, type ReportableSafetyArtifact } from '@/lib/safetyReporting';
+import { reportableSafetyArtifacts, submitEncryptedDmAttachmentReport, type ReportableSafetyArtifact } from '@/lib/safetyReporting';
 import { useTheme } from '@/theme';
 import { Pressable } from './Pressable';
 import { Sheet } from './Sheet';
@@ -40,13 +40,15 @@ export function SafetyReportSheet({
 }) {
   const theme = useTheme();
   const artifacts = useMemo(
-    () => reportableSafetyArtifacts(target?.messageText ?? '', target?.attachments),
-    [target?.attachments, target?.messageText],
+    () => reportableSafetyArtifacts(target?.messageText ?? '', target?.attachments)
+      .filter(item => !item.encryptedAttachment || (!realm && target?.scopeKind === 'dm')),
+    [realm, target?.attachments, target?.messageText, target?.scopeKind],
   );
   const [artifact, setArtifact] = useState<ReportableSafetyArtifact | null>(null);
   const [reason, setReason] = useState<ReportReason>('suspected_csam');
   const [details, setDetails] = useState('');
   const [submitting, setSubmitting] = useState(false);
+  const encryptedDisclosure = Boolean(artifact?.encryptedAttachment && !realm && target?.scopeKind === 'dm');
 
   useEffect(() => {
     setArtifact(artifacts[0] ?? null);
@@ -58,7 +60,7 @@ export function SafetyReportSheet({
     if (!target || !artifact || submitting) return;
     setSubmitting(true);
     try {
-      await (realm ? createApi() : authApi).post('/api/safety/reports', {
+      const report = {
         ...(realm ? { channelId: target.scopeId } : { scopeKind: target.scopeKind, scopeId: target.scopeId }),
         messageId: target.messageId,
         artifactKind: artifact.kind,
@@ -71,14 +73,26 @@ export function SafetyReportSheet({
           // still cannot read any other E2EE DM content.
           selectedMessageText: target.messageText,
         },
-      });
+      };
+      if (artifact.encryptedAttachment) {
+        if (realm || target.scopeKind !== 'dm') throw new Error('Encrypted attachment reports are available only in DMs.');
+        await submitEncryptedDmAttachmentReport(artifact, {
+          ...report,
+          scopeKind: 'dm',
+          scopeId: target.scopeId,
+          artifactKind: 'image',
+        });
+      } else {
+        await (realm ? createApi() : authApi).post('/api/safety/reports', report);
+      }
       onSubmitted(target.messageId, artifact.key);
       onClose();
       Alert.alert('Report received', 'The selected item is hidden while CatRealm reviews the report.');
-    } catch (error: any) {
-      Alert.alert('Could not submit report', realm && error?.response?.status === 404
+    } catch (error: unknown) {
+      const response = (error as { response?: { status?: number; data?: { error?: string } } })?.response;
+      Alert.alert('Could not submit report', realm && response?.status === 404
         ? 'This Realm does not support in-app safety reports yet. Contact its operator, or email safety@catrealm.app for a concern involving a Central account.'
-        : error?.response?.data?.error || 'Try again in a moment.');
+        : response?.data?.error || (error instanceof Error ? error.message : 'Try again in a moment.'));
     } finally {
       setSubmitting(false);
     }
@@ -96,7 +110,9 @@ export function SafetyReportSheet({
         </View>
 
         <Text variant="bodySmall" color={theme.colors.text2}>
-          Reporting hides the selected item. CatRealm receives a copy of this selected message and artifact for safety review. Other encrypted DM messages stay private.
+          {encryptedDisclosure
+            ? 'By submitting, this device decrypts only this attachment and sends its image, filename, and the selected message text to CatRealm Central for safety review. Central cannot independently verify that the image matches the encrypted attachment. If it is not an image, nothing is uploaded. Other encrypted DMs stay private.'
+            : 'Reporting hides the selected item. CatRealm receives a copy of this selected message and artifact for safety review. Other encrypted DM messages stay private.'}
         </Text>
 
         <Text variant="caption" color={theme.colors.text3}>ITEM</Text>
@@ -137,7 +153,9 @@ export function SafetyReportSheet({
           styles.submit,
           { backgroundColor: theme.colors.danger, opacity: !artifact || submitting ? 0.55 : 1 },
         ]}>
-          {submitting ? <ActivityIndicator color="#fff" /> : <Text style={{ color: '#fff', fontWeight: '700' }}>Submit safety report</Text>}
+          {submitting ? <ActivityIndicator color="#fff" /> : <Text style={{ color: '#fff', fontWeight: '700' }}>
+            {encryptedDisclosure ? 'Decrypt and submit image report' : 'Submit safety report'}
+          </Text>}
         </Pressable>
       </ScrollView>
     </Sheet>

@@ -35,7 +35,7 @@ export function DMKeyRecoveryPanel({ conversationId, otherUsername, onIncomingCh
   otherUsername: string;
   onIncomingChange: (pending: boolean) => void;
   onLocalKeyNeedsTrustChange?: (needsTrust: boolean) => void;
-  decryptFailure?: 1 | 2 | 'unknown' | 'rate_limited' | null;
+  decryptFailure?: 2 | 'unknown' | 'rate_limited' | null;
   keySyncRetryAt?: number;
   onRetryMessages?: () => Promise<unknown>;
   onOpenDeviceSettings?: () => void;
@@ -315,10 +315,6 @@ export function DMKeyRecoveryPanel({ conversationId, otherUsername, onIncomingCh
       <Text variant="body" style={{ fontWeight: '700' }}>Key sync is temporarily busy</Text>
       <Text variant="bodySmall" color={theme.colors.text2}>Too many key requests were sent while opening this conversation. Wait for the limit to reset, then retry.</Text>
       {action(retryCountdown > 0 ? `Retry in ${retryCountdown} seconds` : 'Retry messages', retry, busy || retryCountdown > 0)}
-    </> : decryptFailure === 1 ? <>
-      <Text variant="body" style={{ fontWeight: '700' }}>Older message cannot be decrypted</Text>
-      <Text variant="bodySmall" color={theme.colors.text2}>This message uses the older account encryption format. A DM key recovery request cannot unlock it. Check your account sync key or open it on a device that can still read it.</Text>
-      {action('Retry messages', retry)}
     </> : eligible ? <>
       <Text variant="body" style={{ fontWeight: '700' }}>Request decrypt</Text>
       <Text variant="bodySmall" color={theme.colors.text2}>None of your trusted devices can decrypt this DM. Ask {otherUsername} to verify their identity and share an encrypted copy with this device. Verify your identity first.</Text>

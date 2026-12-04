@@ -33,12 +33,13 @@ beforeEach(() => {
   mockAuthState = { user: { id: 'account-a' }, token: 'token-a', syncKey: null };
   useNotificationStore.setState({ items: [], summary: null, loaded: false });
   jest.mocked(AsyncStorage.getItem).mockReset();
+  jest.mocked(AsyncStorage.removeItem).mockClear();
   mockApiGet.mockClear();
 });
 
 test('offline inbox cache never shows another account’s notifications', async () => {
   jest.mocked(AsyncStorage.getItem).mockImplementation(async (key) =>
-    key === 'catrealm:notifications:v2:account-a'
+    key === 'catrealm:notifications:v3:account-a'
       ? JSON.stringify([cachedNotification('from-a')])
       : null,
   );
@@ -52,7 +53,9 @@ test('offline inbox cache never shows another account’s notifications', async 
   await useNotificationStore.getState().load();
 
   expect(useNotificationStore.getState().items).toEqual([]);
-  expect(AsyncStorage.getItem).toHaveBeenCalledWith('catrealm:notifications:v2:account-b');
+  expect(AsyncStorage.getItem).toHaveBeenCalledWith('catrealm:notifications:v3:account-b');
+  expect(AsyncStorage.removeItem).toHaveBeenCalledWith('catrealm:notifications:v2:account-b');
+  expect(AsyncStorage.removeItem).toHaveBeenCalledWith('catrealm:notification-dm-previews:v1:account-b');
 });
 
 test('an old cache read cannot restore notifications after the account changes', async () => {
@@ -60,7 +63,7 @@ test('an old cache read cannot restore notifications after the account changes',
   let oldReadStarted!: () => void;
   const started = new Promise<void>((resolve) => { oldReadStarted = resolve; });
   jest.mocked(AsyncStorage.getItem).mockImplementation((key) => {
-    if (key === 'catrealm:notifications:v2:account-a') {
+    if (key === 'catrealm:notifications:v3:account-a') {
       oldReadStarted();
       return new Promise<string>((resolve) => { releaseOldRead = resolve; });
     }

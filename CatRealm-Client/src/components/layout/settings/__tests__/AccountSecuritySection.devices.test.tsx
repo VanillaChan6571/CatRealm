@@ -1,7 +1,7 @@
 import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 
-const mock = vi.hoisted(() => ({ get: vi.fn(), post: vi.fn(), logout: vi.fn() }));
+const mock = vi.hoisted(() => ({ get: vi.fn(), post: vi.fn(), logout: vi.fn(), audit: vi.fn(), reviewLegacy: vi.fn(), legacy: 0 }));
 vi.mock('react-i18next', () => ({ useTranslation: () => ({ t: (key: string) => key }) }));
 vi.mock('../../../../lib/authApi', () => ({ AUTH_BASE: 'https://auth.example', createAuthenticatedApi: () => ({ get: mock.get, post: mock.post }) }));
 vi.mock('../../../../lib/deviceIdentity', () => ({ getLocalDeviceId: () => 'current-device', clearLocalDeviceIdentity: vi.fn() }));
@@ -14,7 +14,7 @@ vi.mock('../../../../stores/settingsStore', () => ({
     selector({ autoTryHttpRealmGateway: false, setAutoTryHttpRealmGateway: vi.fn() }),
 }));
 vi.mock('../../../../lib/httpRealmGateway', () => ({ httpRealmGatewayEnabled: () => false }));
-vi.mock('../../../../lib/dmKeyVault', () => ({ forgetDMVault: vi.fn(), auditCurrentDMVault: vi.fn() }));
+vi.mock('../../../../lib/dmKeyVault', () => ({ forgetDMVault: vi.fn(), auditCurrentDMVault: mock.audit, reviewLegacyDMConversations: mock.reviewLegacy, getLegacyDMKeyDiagnostics: () => ({ entries: mock.legacy }) }));
 vi.mock('../../../ui/ConfirmDialog', () => ({ ConfirmDialog: () => null }));
 
 import { AccountSecuritySection } from '../AccountSecuritySection';
@@ -29,6 +29,7 @@ const device = (id: string, deviceName: string, revokedAt: number | null = null)
 
 beforeEach(() => {
   vi.clearAllMocks();
+  mock.legacy = 0;
   mock.get.mockImplementation((path: string) => {
     if (path === '/api/devices') return Promise.resolve({ data: { devices: [
       device('old-device', 'Old laptop'), device('current-device', 'Current laptop'),
@@ -39,6 +40,20 @@ beforeEach(() => {
     return Promise.reject(new Error(`Unexpected GET ${path}`));
   });
   mock.post.mockResolvedValue({ data: { success: true } });
+});
+
+it('distinguishes a clean encrypted-vault audit from old plaintext copies', async () => {
+  mock.legacy = 6;
+  mock.audit.mockResolvedValue({ records: 4, accessible: 4, needsReview: 0, couldNotCheck: 0 });
+  mock.reviewLegacy.mockResolvedValue({ entries: 6, matches: [{ username: 'friend', entries: 4 }], unidentified: 2 });
+  render(<AccountSecuritySection />);
+  expect(screen.getByText(/Old plaintext key copies on this installation: 6/)).toBeTruthy();
+  fireEvent.click(screen.getByRole('button', { name: 'Show matching old DM usernames' }));
+  expect(await screen.findByText('@friend: 4 old key entries')).toBeTruthy();
+  expect(screen.getByText('2 entries could not be matched to a DM in this account.')).toBeTruthy();
+  fireEvent.click(screen.getByRole('button', { name: 'Check encrypted keys' }));
+  expect(await screen.findByText(/Encrypted records needing review: 0/)).toBeTruthy();
+  expect(screen.getByText(/These are separate from the encrypted records checked below/)).toBeTruthy();
 });
 afterEach(cleanup);
 

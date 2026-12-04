@@ -14,10 +14,6 @@ export function getAuthHeader() {
   return token ? { Authorization: `Bearer ${token}` } : {};
 }
 
-export function getSyncKey(): string | null {
-  return useAuthStore.getState().syncKey;
-}
-
 export function isRequestAbortError(err: unknown): boolean {
   if (!axios.isAxiosError(err)) return false;
   const code = err.code || '';

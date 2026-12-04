@@ -17,6 +17,7 @@ jest.mock('@react-native-async-storage/async-storage', () => {
   const keys = new Set<string>();
   return { __esModule: true, default: {
     getItem: jest.fn(async () => null),
+    removeItem: async (key: string) => { keys.delete(key); },
     getAllKeys: async () => [...keys],
     multiRemove: async (removed: string[]) => { removed.forEach(key => keys.delete(key)); },
   } };

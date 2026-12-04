@@ -78,7 +78,13 @@ export function formatSystemMessageText(input: {
     case 'retention_request_declined':
       return `${actor} declined a retention change request`;
     case 'dm_e2ee_upgraded':
-      return 'This DM is now encrypted and keys have been synced to account holders.';
+      return 'This DM began using V2 end-to-end encryption.';
+    case 'dm_v1_history_deleted': {
+      const count = asNumber(data?.deletedCount);
+      return count !== null
+        ? `${count} older V1 ${count === 1 ? 'message was' : 'messages were'} deleted during the V2 encryption migration.`
+        : fallback || 'Older V1 messages were deleted during the V2 encryption migration.';
+    }
     case 'avatar_changed':
     case 'group_avatar_changed':
       return `${actor} changed the group photo`;

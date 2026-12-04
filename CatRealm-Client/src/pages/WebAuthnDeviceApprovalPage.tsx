@@ -8,7 +8,12 @@ import { AuthBackdrop } from '../components/auth/AuthBackdrop';
 
 type Step = 'ready' | 'waiting' | 'complete' | 'error';
 
-function friendlyWebAuthnError(message: string) {
+function friendlyWebAuthnError(message: string, mode: 'protection' | 'approval') {
+  if (message.includes('User verification required, but user could not be verified')) {
+    return mode === 'approval'
+      ? 'This security key did not verify you with its PIN or biometric. Set up verification for it or use another verified physical security key, then start again in CatRealm.'
+      : 'This passkey or security key did not verify you with a PIN, fingerprint, or device unlock. Set up verification for it or use another passkey, then start again in CatRealm.';
+  }
   if (message.includes('timed out') || message.includes('not allowed') || message.includes('NotAllowedError')) {
     return 'Security check was cancelled, timed out, or was not allowed by the authenticator.';
   }
@@ -52,7 +57,7 @@ export function WebAuthnDeviceApprovalPage() {
       const rawMessage = axios.isAxiosError(err)
         ? String(err.response?.data?.error || err.message || 'Passkey verification failed.')
         : (err instanceof Error ? err.message : 'Passkey verification failed.');
-      const message = friendlyWebAuthnError(rawMessage);
+      const message = friendlyWebAuthnError(rawMessage, mode);
       await axios.post(`${AUTH_BASE}/api/security/webauthn/desktop/device-${mode}-fail`, {
         flowId,
         flowSecret,
@@ -128,13 +133,15 @@ export function WebAuthnDeviceApprovalPage() {
               <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-danger" />
               <p className="text-sm text-danger">{error || 'Passkey verification failed.'}</p>
             </div>
+            <p className="text-sm text-text-secondary">
+              Return to CatRealm and start {mode === 'protection' ? 'Upgrade Device' : 'Approve Device'} again. This security check cannot be retried from the same link.
+            </p>
             <button
               type="button"
-              onClick={() => setStep('ready')}
-              disabled={!canApprove}
+              onClick={() => window.close()}
               className="w-full rounded-lg bg-accent px-4 py-2 text-sm font-medium text-white transition-colors hover:bg-accent-hover disabled:cursor-not-allowed disabled:opacity-60"
             >
-              Try Again
+              Close Window
             </button>
           </div>
         )}

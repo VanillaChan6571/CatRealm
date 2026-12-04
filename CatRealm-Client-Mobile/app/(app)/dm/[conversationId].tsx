@@ -35,6 +35,7 @@ import { DMRequestBanner } from '@/components/DMRequestBanner';
 import { canSendDM } from '@/lib/dmRequests';
 import { useBlockedUsersStore } from '@/stores/blockedUsersStore';
 import { DMKeyRecoveryPanel } from '@/components/DMKeyRecoveryPanel';
+import { SecureDMAttachments } from '@/components/SecureDMAttachments';
 import { hideReportedAttachments, hideReportedLinks, reportableSafetyArtifacts, safetyHiddenArtifactKeys } from '@/lib/safetyReporting';
 import { useTopBarPadding } from '@/hooks/useTopBarPadding';
 
@@ -179,7 +180,7 @@ const DMMessageRow = memo(function DMMessageRow({
 
   const isOfficial = message.systemType === 'official_announcement';
   if (message.messageType === 'system' && !isOfficial) {
-    const isE2EEUpgrade = message.systemType === 'dm_e2ee_upgraded';
+    const isE2EEUpgrade = message.systemType === 'dm_e2ee_upgraded' || message.systemType === 'dm_v1_history_deleted';
     return (
       <View style={[styles.systemRow]}>
         <Text style={{ fontSize: 13 }}>{isE2EEUpgrade ? '🔒' : '🛠'}</Text>
@@ -286,6 +287,10 @@ const DMMessageRow = memo(function DMMessageRow({
             voiceExpiresAt={message.voiceExpiresAt}
             linkPreviews
           />
+          {message.attachments?.some((attachment) => !attachment.encrypted) ? (
+            <Text variant="caption" color={theme.colors.text3}>Server-readable legacy attachment</Text>
+          ) : null}
+          <SecureDMAttachments message={message} />
           {message.editedAt != null ? (
             <Text variant="caption" color={theme.colors.text3}>{t('common.edited')}</Text>
           ) : null}
@@ -357,6 +362,8 @@ export default function DMScreen() {
   const [reactionsSheetState, setReactionsSheetState] = useState<{ open: boolean; reactions: ReadonlyArray<Reaction> | null; initialEmoji: string | null }>({ open: false, reactions: null, initialEmoji: null });
   const [replyToMessage, setReplyToMessage] = useState<DMMessage | null>(null);
   const [isScrollingOld, setIsScrollingOld] = useState(false);
+  const [historyHeadId, setHistoryHeadId] = useState<string | null>(null);
+  const [pendingJumpId, setPendingJumpId] = useState<string | null>(null);
   const [highlightedMessageId, setHighlightedMessageId] = useState<string | null>(null);
   const [showE2EInfo, setShowE2EInfo] = useState(false);
   const [showNotificationControls, setShowNotificationControls] = useState(false);
@@ -369,6 +376,10 @@ export default function DMScreen() {
   const [peerKeyRecoveryPending, setPeerKeyRecoveryPending] = useState(false);
   const [keyRefreshRevision, setKeyRefreshRevision] = useState(0);
   const flatListRef = useRef<FlatList<DMMessage>>(null);
+  const warpingToCurrentRef = useRef(false);
+  const newestMessageIdRef = useRef<string | null>(null);
+  const frozenMessagesRef = useRef<DMMessage[] | null>(null);
+  const hiddenConversationSafetyLinksRef = useRef<Set<string> | null>(null);
   const typingTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   const typingActiveRef = useRef(false);
   const typingSentAtRef = useRef(0);
@@ -388,13 +399,19 @@ export default function DMScreen() {
   const blocked = useBlockedUsersStore((s) => !!conversation && s.blockedUsers.has(conversation.otherUserId));
   const canSend = canSendDM(conversation, blocked);
   const messages = useDMStore((s) => s.messages[conversationId] ?? EMPTY_DM_MESSAGES);
-  const hiddenConversationSafetyLinks = useMemo(() => new Set(messages.flatMap((message) => [...(hiddenSafetyArtifacts[message.id] ?? []), ...safetyHiddenArtifactKeys(message.safetyArtifacts)].filter((key) => key.startsWith('link:')))), [messages, hiddenSafetyArtifacts]);
-  const decryptFailure = useMemo((): 1 | 2 | 'unknown' | 'rate_limited' | null => {
+  newestMessageIdRef.current = messages[messages.length - 1]?.id ?? null;
+  const hiddenConversationSafetyLinks = useMemo(() => {
+    const next = new Set(messages.flatMap((message) => [...(hiddenSafetyArtifacts[message.id] ?? []), ...safetyHiddenArtifactKeys(message.safetyArtifacts)].filter((key) => key.startsWith('link:'))));
+    const previous = hiddenConversationSafetyLinksRef.current;
+    if (previous?.size === next.size && [...next].every((key) => previous.has(key))) return previous;
+    hiddenConversationSafetyLinksRef.current = next;
+    return next;
+  }, [messages, hiddenSafetyArtifacts]);
+  const decryptFailure = useMemo((): 2 | 'unknown' | 'rate_limited' | null => {
     const failed = messages.filter((message) => message.systemType === 'decrypt_failed');
     if (!failed.length) return null;
     if (failed.some((message) => message.systemData?.keySyncRateLimited === true)) return 'rate_limited';
     if (failed.some((message) => message.systemData?.encryptedVersion === 2)) return 2;
-    if (failed.some((message) => message.systemData?.encryptedVersion === 1)) return 1;
     return 'unknown';
   }, [messages]);
   const keySyncRetryAt = useMemo(() => Math.max(0, ...messages
@@ -463,6 +480,10 @@ export default function DMScreen() {
   useFocusEffect(
     useCallback(() => {
       let cancelled = false;
+      warpingToCurrentRef.current = false;
+      setHistoryHeadId(null);
+      setPendingJumpId(null);
+      setIsScrollingOld(false);
       setActiveConversationId(conversationId);
 
       void (async () => {
@@ -487,8 +508,25 @@ export default function DMScreen() {
     }, [conversationId, fetchConversations, fetchMessages, markAsRead, fetchPins, releaseMessages, setActiveConversationId, isOfficialSystemDM]),
   );
 
-  // FlatList is inverted; reverse so newest renders at bottom
-  const displayMessages = useMemo(() => [...messages].reverse(), [messages]);
+  // Keep the visible rows fixed while newer messages arrive. Older pages
+  // and edits to visible messages can still update the list.
+  const displayMessages = useMemo(() => {
+    const reversed = [...messages].reverse();
+    if (!historyHeadId) {
+      frozenMessagesRef.current = null;
+      return reversed;
+    }
+    const headIndex = reversed.findIndex((message) => message.id === historyHeadId);
+    if (headIndex < 0) return reversed;
+    const visible = reversed.slice(headIndex);
+    const previous = frozenMessagesRef.current;
+    if (previous?.length === visible.length && previous.every((message, index) => message === visible[index])) {
+      return previous;
+    }
+    frozenMessagesRef.current = visible;
+    return visible;
+  }, [messages, historyHeadId]);
+  const showOldMessagesBanner = isScrollingOld || Boolean(historyHeadId && messages[messages.length - 1]?.id !== historyHeadId);
 
   const handleSend = async (serializedText?: string, localAttachments?: LocalComposerAttachment[], options?: ComposerSendOptions) => {
     const body = (serializedText ?? draft).trim();
@@ -524,6 +562,9 @@ export default function DMScreen() {
         setDraft(body);
         Alert.alert(t('chat.sendFailed'), t('chat.sendFailedMsg'));
       }
+    } catch (error) {
+      setDraft(body);
+      Alert.alert(t('chat.sendFailed'), error instanceof Error ? error.message : t('chat.sendFailedMsg'));
     } finally {
       setSending(false);
     }
@@ -536,11 +577,18 @@ export default function DMScreen() {
   }, [loading, hasMore, oldestCursor, conversationId, fetchMessages]);
 
   const handleScroll = useCallback((event: { nativeEvent: { contentOffset: { y: number } } }) => {
-    const offsetY = event.nativeEvent.contentOffset.y;
-    setIsScrollingOld(offsetY > 9000);
+    const distanceFromLatest = Math.abs(event.nativeEvent.contentOffset.y);
+    if (warpingToCurrentRef.current && distanceFromLatest < 50) {
+      warpingToCurrentRef.current = false;
+    } else if (!warpingToCurrentRef.current && distanceFromLatest > 100) {
+      setHistoryHeadId((current) => current ?? newestMessageIdRef.current);
+    }
+    setIsScrollingOld(distanceFromLatest > 9000);
   }, []);
 
   const handleWarpToCurrent = useCallback(() => {
+    warpingToCurrentRef.current = true;
+    setHistoryHeadId(null);
     flatListRef.current?.scrollToOffset({ offset: 0, animated: true });
     setIsScrollingOld(false);
   }, []);
@@ -583,7 +631,12 @@ export default function DMScreen() {
     });
     if (!match) return;
     const idx = displayMessages.findIndex((m) => m.id === match.id);
-    if (idx < 0) return;
+    if (idx < 0) {
+      warpingToCurrentRef.current = true;
+      setHistoryHeadId(null);
+      setPendingJumpId(match.id);
+      return;
+    }
     flatListRef.current?.scrollToIndex({ index: idx, animated: true, viewPosition: 0.4 });
     setHighlightedMessageId(match.id);
     setTimeout(() => setHighlightedMessageId(null), 2200);
@@ -591,11 +644,33 @@ export default function DMScreen() {
 
   const handleJumpToMessage = useCallback((messageId: string) => {
     const idx = displayMessages.findIndex((m) => m.id === messageId);
-    if (idx < 0) return;
+    if (idx < 0) {
+      if (messages.some((message) => message.id === messageId)) {
+        warpingToCurrentRef.current = true;
+        setHistoryHeadId(null);
+        setPendingJumpId(messageId);
+      }
+      return;
+    }
     flatListRef.current?.scrollToIndex({ index: idx, animated: true, viewPosition: 0.4 });
     setHighlightedMessageId(messageId);
     setTimeout(() => setHighlightedMessageId(null), 2200);
-  }, [displayMessages]);
+  }, [displayMessages, messages]);
+
+  useEffect(() => {
+    if (!pendingJumpId || historyHeadId) return;
+    const index = displayMessages.findIndex((message) => message.id === pendingJumpId);
+    if (index >= 0) {
+      clearTimeout(actionHandoffRef.current);
+      actionHandoffRef.current = setTimeout(() => {
+        flatListRef.current?.scrollToIndex({ index, animated: true, viewPosition: 0.4 });
+        setHighlightedMessageId(pendingJumpId);
+        setTimeout(() => setHighlightedMessageId(null), 2200);
+        warpingToCurrentRef.current = false;
+      }, 50);
+    }
+    setPendingJumpId(null);
+  }, [pendingJumpId, historyHeadId, displayMessages]);
 
   // Jumping while a sheet's Modal is still dismissing silently no-ops the
   // scroll; wait out the exit animation first.
@@ -807,7 +882,7 @@ export default function DMScreen() {
           decryptFailure={decryptFailure}
           keySyncRetryAt={keySyncRetryAt}
           onRetryMessages={async () => {
-            if (decryptFailure !== 1 && decryptFailure !== 'rate_limited') await retryCurrentDeviceDMKey(conversationId);
+            if (decryptFailure !== 'rate_limited') await retryCurrentDeviceDMKey(conversationId);
             await fetchMessages(conversationId);
           }}
           onOpenDeviceSettings={() => router.push({ pathname: '/settings', params: { section: 'account-security' } })}
@@ -968,30 +1043,30 @@ export default function DMScreen() {
               {/* Body */}
               <ScrollView style={{ maxHeight: 340 }} contentContainerStyle={{ padding: 20, gap: 16 }}>
                 <View style={{ gap: 4 }}>
-                  <Text variant="body" style={{ fontWeight: '600' }}>{t('chat.trueE2EE')}</Text>
+                  <Text variant="body" style={{ fontWeight: '600' }}>{t('chat.dmV2TextHeading')}</Text>
                   <Text variant="caption" color={theme.colors.text2} style={{ lineHeight: 18 }}>
-                    {t('chat.e2eeAesDesc')}
+                    {t('chat.dmV2TextDesc')}
                   </Text>
                 </View>
 
                 <View style={{ gap: 4 }}>
                   <Text variant="body" style={{ fontWeight: '600' }}>{t('chat.deviceKeyExchange')}</Text>
                   <Text variant="caption" color={theme.colors.text2} style={{ lineHeight: 18 }}>
-                    {t('chat.e2eeKeyDesc')}
+                    {t('chat.dmV2KeyDesc')}
                   </Text>
                 </View>
 
                 <View style={{ gap: 4 }}>
                   <Text variant="body" style={{ fontWeight: '600' }}>{t('chat.messageStorage')}</Text>
                   <Text variant="caption" color={theme.colors.text2} style={{ lineHeight: 18 }}>
-                    {t('chat.e2eeStorageDesc')}
+                    {t('chat.dmV2StorageDesc')}
                   </Text>
                 </View>
 
                 <View style={{ backgroundColor: 'rgba(52,211,153,0.1)', borderRadius: 10, borderWidth: 1, borderColor: 'rgba(52,211,153,0.25)', padding: 12 }}>
                   <Text variant="caption" style={{ color: '#6ee7b7', lineHeight: 17 }}>
                     <Text variant="caption" style={{ fontWeight: '700', color: '#6ee7b7' }}>{t('chat.securityNote')}</Text>
-                    {t('chat.e2eeSecurityNote')}
+                    {t('chat.dmV2SecurityNote')}
                   </Text>
                 </View>
               </ScrollView>
@@ -1009,6 +1084,7 @@ export default function DMScreen() {
 
       <SwipeSidebarContainer style={{ overflow: 'hidden' }}>
         <View style={{ flex: 1 }}>
+          <View style={{ flex: 1 }}>
           <FlatList
             ref={flatListRef}
             keyboardDismissMode={Platform.OS === 'ios' ? 'interactive' : 'on-drag'}
@@ -1019,6 +1095,7 @@ export default function DMScreen() {
             onScroll={handleScroll}
             scrollEventThrottle={100}
             inverted
+            maintainVisibleContentPosition={{ minIndexForVisible: 0, autoscrollToTopThreshold: 50 }}
             data={displayMessages}
             keyExtractor={(item) => item.id}
             extraData={flatListExtraData}
@@ -1046,23 +1123,23 @@ export default function DMScreen() {
               ) : null
             }
           />
-
-          {typingUsers.length > 0 ? (
-            <View style={[styles.typingBar, { borderTopColor: theme.colors.lineSoft }]}>
-              <Avatar
-                username={conversation?.otherUsername ?? t('notifications.someone')}
-                uri={conversation?.otherAvatar ?? null}
-                size={20}
-                shape="square"
-                showStatus={false}
-              />
-              <Text variant="caption" color={theme.colors.text3}>
-                {t('chat.isTyping', { name: conversation?.otherDisplayName ?? conversation?.otherUsername ?? t('notifications.someone') })}
-              </Text>
-            </View>
-          ) : null}
-
-          {isScrollingOld && (
+          {(typingUsers.length > 0 || showOldMessagesBanner) && (
+            <View pointerEvents="box-none" style={styles.messageListOverlays}>
+            {typingUsers.length > 0 && (
+              <View style={[styles.typingBar, { backgroundColor: theme.colors.bgElev1, borderTopColor: theme.colors.lineSoft }]}>
+                <Avatar
+                  username={conversation?.otherUsername ?? t('notifications.someone')}
+                  uri={conversation?.otherAvatar ?? null}
+                  size={20}
+                  shape="square"
+                  showStatus={false}
+                />
+                <Text variant="caption" color={theme.colors.text3}>
+                  {t('chat.isTyping', { name: conversation?.otherDisplayName ?? conversation?.otherUsername ?? t('notifications.someone') })}
+                </Text>
+              </View>
+            )}
+            {showOldMessagesBanner && (
             <View style={[styles.oldMessagesBanner, { backgroundColor: theme.colors.bgElev1, borderTopColor: theme.colors.lineSoft }]}>
               <Text variant="caption" color={theme.colors.text3} style={{ flex: 1 }}>
                 {t('chat.viewingOldMessages')}
@@ -1073,7 +1150,11 @@ export default function DMScreen() {
                 </Text>
               </TouchableOpacity>
             </View>
+            )}
+            </View>
           )}
+          </View>
+
           {replyToMessage && (
             <View style={[styles.replyBar, { backgroundColor: theme.colors.bgElev1, borderTopColor: theme.colors.lineSoft }]}>
               <CornerUpLeft color={theme.colors.accent} size={14} />
@@ -1373,6 +1454,13 @@ const styles = StyleSheet.create({
     paddingVertical: 10,
     borderTopWidth: StyleSheet.hairlineWidth,
     gap: 10,
+  },
+  messageListOverlays: {
+    position: 'absolute',
+    right: 0,
+    bottom: 0,
+    left: 0,
+    zIndex: 1,
   },
   warpBtn: {
     borderRadius: 6,

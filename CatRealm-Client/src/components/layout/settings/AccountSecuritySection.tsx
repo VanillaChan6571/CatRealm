@@ -13,7 +13,7 @@ import { approveSurvivingDevice } from '../../../lib/approveSurvivingDevice';
 import { ConfirmDialog } from '../../ui/ConfirmDialog';
 import { useSettingsStore } from '../../../stores/settingsStore';
 import { httpRealmGatewayEnabled } from '../../../lib/httpRealmGateway';
-import { auditCurrentDMVault, forgetDMVault, type DMVaultAudit } from '../../../lib/dmKeyVault';
+import { auditCurrentDMVault, forgetDMVault, getLegacyDMKeyDiagnostics, reviewLegacyDMConversations, type DMVaultAudit, type LegacyDMConversationReview } from '../../../lib/dmKeyVault';
 
 type BackupCode = { code: string; used: boolean };
 type BackupStatus = { generated: false } | { generated: true; total: number; remaining: number; generatedAt: number };
@@ -1267,16 +1267,26 @@ function DangerZoneSection() {
 }
 
 function LocalDMKeyAuditSection() {
-  const accountId = useAuthStore((state) => state.user?.id);
+  const oldCopies = getLegacyDMKeyDiagnostics()?.entries ?? 0;
   const [audit, setAudit] = useState<DMVaultAudit | null>(null);
   const [running, setRunning] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [oldDMs, setOldDMs] = useState<LegacyDMConversationReview | null>(null);
+  const [oldDMsLoading, setOldDMsLoading] = useState(false);
+  const [oldDMsError, setOldDMsError] = useState<string | null>(null);
 
-  useEffect(() => {
-    setAudit(null);
-    setError(null);
-    setRunning(false);
-  }, [accountId]);
+  async function identifyOldDMs() {
+    setOldDMsLoading(true);
+    setOldDMs(null);
+    setOldDMsError(null);
+    try {
+      setOldDMs(await reviewLegacyDMConversations());
+    } catch (cause) {
+      setOldDMsError(cause instanceof Error ? cause.message : 'Could not identify old DM key entries.');
+    } finally {
+      setOldDMsLoading(false);
+    }
+  }
 
   async function runAudit() {
     setRunning(true);
@@ -1293,14 +1303,34 @@ function LocalDMKeyAuditSection() {
 
   return (
     <div>
-      <h5 className="text-sm font-semibold text-text-primary">Local DM key check</h5>
-      <p className="mt-1 text-xs text-text-muted">Check whether this account can access the conversations named by keys in this device’s encrypted vault. This check does not move, reveal, or delete keys.</p>
+      <h5 className="text-sm font-semibold text-text-primary">Encrypted DM vault check</h5>
+      <p className="mt-1 text-xs text-text-muted">Check whether this account can access the conversations named by keys in this device’s encrypted vault. This check does not move, reveal, or delete keys. It does not assess old plaintext copies.</p>
+      {oldCopies > 0 && <p className="mt-2 text-xs text-amber-400">Old plaintext key copies on this installation: {oldCopies}. These are separate from the encrypted records checked below.</p>}
+      {oldCopies > 0 && (
+        <div className="mt-2 text-xs text-text-secondary">
+          <button type="button" onClick={() => void identifyOldDMs()} disabled={oldDMsLoading} className="rounded bg-bg-hover px-3 py-2 font-medium text-text-primary disabled:opacity-60">
+            {oldDMsLoading ? 'Checking old DMs…' : 'Show matching old DM usernames'}
+          </button>
+          {oldDMs && (
+            <div role="status" className="mt-2 space-y-1">
+              {oldDMs.matches.length > 0 ? (
+                <ul className="list-disc pl-5">
+                  {oldDMs.matches.map((match) => <li key={match.username}>@{match.username}: {match.entries} old key {match.entries === 1 ? 'entry' : 'entries'}</li>)}
+                </ul>
+              ) : <p>No old key entries matched a DM accessible to this account.</p>}
+              {oldDMs.unidentified > 0 && <p>{oldDMs.unidentified} {oldDMs.unidentified === 1 ? 'entry' : 'entries'} could not be matched to a DM in this account.</p>}
+              <p>A match does not prove who saved the key or whether older messages can be decrypted.</p>
+            </div>
+          )}
+          {oldDMsError && <p role="alert" className="mt-2 text-danger">{oldDMsError}</p>}
+        </div>
+      )}
       <button type="button" onClick={() => void runAudit()} disabled={running} className="mt-3 rounded bg-accent px-3 py-2 text-xs font-medium text-white disabled:opacity-60">
-        {running ? 'Checking DM keys…' : 'Check local DM keys'}
+        {running ? 'Checking encrypted keys…' : 'Check encrypted keys'}
       </button>
       {audit && (
         <div role="status" className="mt-3 text-xs text-text-secondary">
-          <p>Encrypted key records: {audit.records}. Accessible to this account: {audit.accessible}. Need review: {audit.needsReview}. Could not check: {audit.couldNotCheck}.</p>
+          <p>Encrypted key records: {audit.records}. Accessible to this account: {audit.accessible}. Encrypted records needing review: {audit.needsReview}. Encrypted records not checked: {audit.couldNotCheck}.</p>
           {audit.needsReview > 0 && <p className="mt-1 text-amber-400">Some records name conversations this account cannot access. They may belong to another account or an unavailable conversation. Keep this app’s data for review.</p>}
           {audit.couldNotCheck > 0 && <p className="mt-1 text-amber-400">Some conversations could not be checked. Try again when Central is available.</p>}
           {audit.records > 0 && audit.needsReview === 0 && audit.couldNotCheck === 0 && <p className="mt-1">Every local key record names a conversation accessible to this account. This does not prove which account originally saved each key.</p>}
@@ -1314,6 +1344,7 @@ function LocalDMKeyAuditSection() {
 // ── Top-level export ────────────────────────────────────────────────────────────
 export function AccountSecuritySection() {
   const { t } = useTranslation();
+  const accountId = useAuthStore((state) => state.user?.id);
   const autoTryHttpRealmGateway = useSettingsStore((s) => s.autoTryHttpRealmGateway);
   const setAutoTryHttpRealmGateway = useSettingsStore((s) => s.setAutoTryHttpRealmGateway);
   return (
@@ -1352,7 +1383,7 @@ export function AccountSecuritySection() {
           <SecurityKeysSection />
         </div>
         <div className="bg-bg-hover/30 p-4 rounded-lg">
-          <LocalDMKeyAuditSection />
+          <LocalDMKeyAuditSection key={accountId} />
         </div>
         <div className="bg-bg-hover/30 p-4 rounded-lg">
           <DevicesSection />

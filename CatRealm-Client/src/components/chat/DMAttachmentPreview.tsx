@@ -35,6 +35,10 @@ import { AutoSizingChatImage } from './AutoSizingChatImage';
 import { InlineChatVideo } from './InlineChatVideo';
 import type { MediaViewerPlayback } from '../../lib/chatMedia';
 import { getNsfwSubtagLabels, shouldBlurAttachmentForNsfwTags } from '../../utils/nsfw';
+import { loadConversationSecretForCurrentDevice } from '../../messaging/crypto/dmKeyStore';
+import { decryptDmAttachment, type DecryptedDmAttachment } from '../../messaging/crypto/dmAttachmentCrypto';
+import type { MessageAttachment } from '../../types';
+import { useAuthStore } from '../../stores/authStore';
 
 type DMAttachmentPreviewProps = {
   message: DMMessage;
@@ -61,7 +65,7 @@ export function formatDmAttachmentSize(bytes?: number | null) {
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 }
 
-export function DMAttachmentPreview({
+function LegacyDMAttachmentPreview({
   message,
   authBase,
   senderUsername,
@@ -299,4 +303,80 @@ export function DMAttachmentPreview({
       {size ? <span className="text-text-muted">({size})</span> : null}
     </a>
   );
+}
+
+function EncryptedAttachment({ attachment, message, authBase }: { attachment: MessageAttachment; message: DMMessage; authBase: string }) {
+  const accountId = useAuthStore((state) => state.user?.id);
+  const sessionToken = useAuthStore((state) => state.token);
+  const allowNsfw = useContentSocialStore((state) => state.allowNsfw);
+  const nsfwLewds = useContentSocialStore((state) => state.nsfwLewds);
+  const nsfwBlood = useContentSocialStore((state) => state.nsfwBlood);
+  const nsfwGore = useContentSocialStore((state) => state.nsfwGore);
+  const [opened, setOpened] = useState<(DecryptedDmAttachment & { url: string; ownerId: string; ownerToken: string }) | null>(null);
+  const [revealed, setRevealed] = useState(false);
+  const [opening, setOpening] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  useEffect(() => () => { if (opened) URL.revokeObjectURL(opened.url); }, [opened]);
+  useEffect(() => {
+    if (opened && (opened.ownerId !== accountId || opened.ownerToken !== sessionToken)) setOpened(null);
+  }, [opened, accountId, sessionToken]);
+  const shouldBlur = !revealed && shouldBlurAttachmentForNsfwTags(message.nsfwTags, { allowNsfw, nsfwLewds, nsfwBlood, nsfwGore });
+  const expired = typeof message.voiceExpiresAt === 'number' && message.voiceExpiresAt > 0 && Date.now() > message.voiceExpiresAt;
+  const open = async () => {
+    if (opening || (opened && opened.ownerId === accountId && opened.ownerToken === sessionToken)) return;
+    setOpening(true);
+    setError(null);
+    try {
+      const ownerId = accountId;
+      const ownerToken = sessionToken;
+      if (!ownerId || !ownerToken) throw new Error('Sign in to open this attachment');
+      const isCurrent = () => useAuthStore.getState().user?.id === ownerId && useAuthStore.getState().token === ownerToken;
+      if (!attachment.attachmentId || !Number.isInteger(attachment.keyVersion)) throw new Error('Encrypted attachment metadata is missing');
+      const secret = await loadConversationSecretForCurrentDevice(message.conversationId, attachment.keyVersion!);
+      if (!secret) throw new Error('This device does not have the DM key for this attachment');
+      const signedUrl = resolveDmAttachmentUrl(authBase, attachment.url);
+      if (!signedUrl) throw new Error('Encrypted attachment URL is missing');
+      const parsedUrl = new URL(signedUrl);
+      if (parsedUrl.origin !== new URL(authBase).origin || !parsedUrl.pathname.startsWith('/uploads/dms/')) throw new Error('Invalid Central attachment URL');
+      if (!isCurrent()) throw new Error('Account changed while opening attachment');
+      const response = await fetch(signedUrl);
+      if (!response.ok) throw new Error(`Attachment download failed (HTTP ${response.status})`);
+      const encrypted = await response.blob();
+      if (!isCurrent()) throw new Error('Account changed while opening attachment');
+      const plaintext = await decryptDmAttachment(encrypted, secret, message.conversationId, attachment.attachmentId, attachment.keyVersion!);
+      if (!isCurrent()) throw new Error('Account changed while opening attachment');
+      setOpened({ ...plaintext, url: URL.createObjectURL(plaintext.blob), ownerId, ownerToken });
+    } catch (caught) {
+      setError(caught instanceof Error ? caught.message : 'Could not decrypt this attachment');
+    } finally {
+      setOpening(false);
+    }
+  };
+  return (
+    <div className="mt-2 rounded-lg border border-border bg-bg-elevated px-3 py-2 text-sm text-text-primary">
+      <div>🔒 End-to-end encrypted attachment</div>
+      {expired ? <div className="mt-1 text-text-muted">Voice message expired</div> : !opened || opened.ownerId !== accountId || opened.ownerToken !== sessionToken ? <button type="button" disabled={opening} onClick={open} className="mt-1 text-accent hover:underline disabled:opacity-60">{opening ? 'Decrypting…' : 'Decrypt and open'}</button> : (
+        <div className="mt-2 flex flex-col gap-2">
+          {shouldBlur ? <button type="button" onClick={() => setRevealed(true)} className="rounded-lg border border-border bg-black/45 px-3 py-2 text-white">Spoiler or NSFW media — click to reveal</button> : <>
+            {opened.mime.startsWith('image/') && <img src={opened.url} alt={opened.name} className="max-w-xl max-h-96 rounded-lg object-contain" />}
+            {opened.mime.startsWith('video/') && <video src={opened.url} controls className="max-w-xl max-h-96 rounded-lg" />}
+            {opened.mime.startsWith('audio/') && <audio src={opened.url} controls />}
+            <a href={opened.url} download={opened.name} className="text-accent hover:underline">Download {opened.name}</a>
+          </>}
+        </div>
+      )}
+      {error && <div role="alert" className="mt-1 text-red-400">{error}</div>}
+    </div>
+  );
+}
+
+export function DMAttachmentPreview(props: DMAttachmentPreviewProps) {
+  const attachments = props.message.attachments;
+  if (attachments?.some((attachment) => attachment.encrypted)) {
+    return <div className="flex flex-wrap gap-2">{attachments.map((attachment, index) => attachment.encrypted
+      ? <EncryptedAttachment key={attachment.attachmentId ?? index} attachment={attachment} message={props.message} authBase={props.authBase} />
+      : <div key={index}><span className="text-xs text-text-muted">Server-readable legacy attachment</span><LegacyDMAttachmentPreview {...props} message={{ ...props.message, attachments: [attachment], attachmentUrl: attachment.url, attachmentName: attachment.name, attachmentType: attachment.type ?? attachment.mime, attachmentSize: attachment.size }} /></div>)}</div>;
+  }
+  if (!attachments?.length && !props.message.attachmentUrl) return null;
+  return <div><div className="text-xs text-text-muted">Server-readable legacy attachment</div><LegacyDMAttachmentPreview {...props} /></div>;
 }

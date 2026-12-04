@@ -101,6 +101,17 @@ describe('realm socket recovery', () => {
     h.dispose();
   });
 
+  it('immediately re-exchanges an expired token after a server-forced session cap', async () => {
+    const h = setup();
+    h.socket.auth.token = tokenExpiringAt(Math.floor(Date.now() / 1000) - 1);
+    h.socket.emit('disconnect', 'io server disconnect');
+    await vi.advanceTimersByTimeAsync(0);
+    expect(h.refreshToken).toHaveBeenCalledTimes(1);
+    expect(h.socket.auth.token).toBe('new-token');
+    expect(h.socket.connect).toHaveBeenCalledTimes(1);
+    h.dispose();
+  });
+
   it('stops retries on explicit membership rejection', async () => {
     const h = setup();
     h.socket.emit('disconnect', 'io server disconnect');

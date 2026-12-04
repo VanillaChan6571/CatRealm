@@ -4,7 +4,7 @@ import type { ServerInfo, User, CentralRegPending } from '../types';
 import { authApi, createAuthenticatedApi, confirmOrExpireCentralSession, refreshCentralSessionIfNeeded, AUTH_BASE, getCentralDeviceHeaders } from '../lib/authApi';
 import { createApi } from '../lib/api';
 import { reconcileIncomingCentralProfileActivity, scheduleStaleCentralProfileActivityClear } from '../lib/centralProfileActivity';
-import { saveSession, loadSession, clearSession, clearServers, decodeToken, parseTokenUser } from '../utils/token';
+import { saveSession, loadSession, clearSession, clearServers, clearCentralServers, decodeToken, parseTokenUser } from '../utils/token';
 import { disconnectSocket } from '../lib/socket';
 import { clearAllDMStorage } from '../messaging/persistence/dmStorage';
 import { usePinnedStore } from './pinnedStore';
@@ -328,6 +328,7 @@ export const useAuthStore = create<AuthState>((set, get) => ({
       deferredLocalServerUrl: null,
     });
     clearServers();
+    if (current.user?.accountType === 'central') clearCentralServers(current.user.id);
     onLogoutCallback?.(false);
   },
 

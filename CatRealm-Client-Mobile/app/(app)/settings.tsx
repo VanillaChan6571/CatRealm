@@ -32,6 +32,7 @@ import Reanimated, { interpolate, runOnJS, useAnimatedStyle, useSharedValue, wit
 import { useTheme } from '@/theme';
 import { Text, IconBtn, Pressable, Avatar, StatusDot } from '@/components';
 import { TranslationPacksList } from '@/components/settings/TranslationPacksList';
+import { LegacyDMKeyNotice } from '@/components/settings/LegacyDMKeyNotice';
 import { VoiceRegionSection } from '@/components/settings/VoiceRegionSection';
 import { ServerIcon } from '@/components/ServerIcon';
 import { DeleteAccountConfirmModal } from '@/components/settings/DeleteAccountConfirmModal';
@@ -3531,6 +3532,7 @@ export default function SettingsScreen() {
               ) : null}
             </View>
             <AccountPasskeysSection />
+            <LegacyDMKeyNotice />
             <AccountDevicesSection />
             {user?.accountType === 'central' ? (
               <View style={{ paddingHorizontal: theme.spacing.lg, paddingTop: theme.spacing.lg }}>

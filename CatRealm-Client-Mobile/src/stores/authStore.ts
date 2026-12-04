@@ -36,6 +36,7 @@ import { disconnectSocket } from '@/lib/socket';
 import { unregisterPushToken, unregisterVoipPushToken } from '@/lib/pushNotifications';
 import { useSavedAccountsStore, type SavedAccount } from '@/stores/savedAccountsStore';
 import { resetAllStores } from '@/lib/resetAllStores';
+import { clearCachedServers } from '@/stores/serverStore';
 import { clearConversationSecretsForAccount } from '@/lib/dmSecretStorage';
 
 const AUTH_BASE = (
@@ -412,6 +413,7 @@ export const useAuthStore = create<AuthState>((set, get) => ({
     await Promise.all(removals);
     if (currentUser) {
       await useSavedAccountsStore.getState().remove(currentUser.id);
+      await clearCachedServers(currentUser.id);
     }
     set({
       user: null,
@@ -775,5 +777,6 @@ export const useAuthStore = create<AuthState>((set, get) => ({
       ...(account?.accountType === 'central' ? [forgetCentralLoginDeviceCredentials(account.username)] : []),
     ]);
     await useSavedAccountsStore.getState().remove(userId);
+    await clearCachedServers(userId);
   },
 }));

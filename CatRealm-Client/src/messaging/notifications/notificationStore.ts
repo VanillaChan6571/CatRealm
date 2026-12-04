@@ -1,7 +1,8 @@
 import { create } from 'zustand';
 import { createAuthenticatedApi } from '../../lib/authApi';
 
-const PREVIEW_CACHE_KEY = 'catrealm.notification-dm-previews.v1';
+const LEGACY_PREVIEW_CACHE_KEY = 'catrealm.notification-dm-previews.v1';
+const PREVIEW_CACHE_KEY = 'catrealm.notification-dm-previews.v2';
 import { useDMStore } from '../../stores/dmStore';
 import { useServerStore } from '../../stores/serverStore';
 import { getLocalDeviceId } from '../../lib/deviceIdentity';
@@ -47,10 +48,18 @@ interface NotificationState {
   hydrateDmPreviews: () => void;
 }
 
+function clearLegacyPreviewCache() {
+  try { localStorage.removeItem(LEGACY_PREVIEW_CACHE_KEY); } catch { /* Storage may be unavailable. */ }
+}
+
+clearLegacyPreviewCache();
+
 function readPreviewCache(): Record<string, string> {
+  clearLegacyPreviewCache();
   try { return JSON.parse(localStorage.getItem(PREVIEW_CACHE_KEY) || '{}') as Record<string, string>; } catch { return {}; }
 }
 function writePreviewCache(items: CentralNotification[]) {
+  clearLegacyPreviewCache();
   const next = Object.fromEntries(items
     .filter((item) => item.type === 'dm_message' && item.localPreviewText)
     .map((item) => [item.id, item.localPreviewText as string]));

@@ -36,6 +36,7 @@ export const useDMStore = create<DMState>((set, get) => ({
       dmViewOpen: false,
       loading: false,
       error: null,
+      localCacheWarning: null,
       initialized: false,
       scheduledDMs: {},
       dmPinsByConversation: {},

@@ -5,6 +5,7 @@ export type ReportableSafetyArtifact = {
   kind: 'image' | 'link';
   label: string;
   evidence: Record<string, unknown>;
+  encryptedAttachment?: { url: string; attachmentId: string; keyVersion: number };
 };
 
 const URL_RE = /https?:\/\/[^\s<>"'`]+/gi;
@@ -24,6 +25,18 @@ function normalizedUrl(value: string): string | null {
 export function reportableSafetyArtifacts(text: string, attachments?: MessageAttachment[] | null): ReportableSafetyArtifact[] {
   const artifacts: ReportableSafetyArtifact[] = [];
   (attachments ?? []).forEach((attachment, index) => {
+    if (attachment.encrypted === true && typeof attachment.attachmentId === 'string'
+      && /^[0-9a-f]{32}$/.test(attachment.attachmentId)
+      && Number.isSafeInteger(attachment.keyVersion) && (attachment.keyVersion ?? 0) > 0) {
+      artifacts.push({
+        key: `attachment:${index}`,
+        kind: 'image',
+        label: `Encrypted attachment ${index + 1}`,
+        evidence: { attachmentIndex: index, attachmentId: attachment.attachmentId, keyVersion: attachment.keyVersion },
+        encryptedAttachment: { url: attachment.url, attachmentId: attachment.attachmentId, keyVersion: attachment.keyVersion! },
+      });
+      return;
+    }
     const mime = attachment.mime ?? attachment.type ?? '';
     if (!mime.startsWith('image/')) return;
     artifacts.push({

@@ -356,7 +356,10 @@ export default function AppLayout() {
   // and server profile screens do not depend on visiting the Servers tab first.
   useEffect(() => {
     if (token && syncKey && user?.accountType === 'central') {
-      void fetchServersForCentral();
+      const accountId = user.id;
+      void useServerStore.getState().hydrate(accountId).then(() => {
+        if (useAuthStore.getState().user?.id === accountId) void fetchServersForCentral();
+      });
     } else if (token && user?.accountType !== 'central' && serverUrl) {
       setServers([
         {

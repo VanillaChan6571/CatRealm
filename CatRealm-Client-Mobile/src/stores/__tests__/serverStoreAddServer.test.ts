@@ -108,6 +108,59 @@ test('synced realms refresh with audience-bound assertions instead of the Centra
   expect(useServerStore.getState().servers[0].token).toBe('realm-token');
 });
 
+test('an expired Realm credential is replaced using a fresh scoped Central assertion', async () => {
+  useServerStore.setState({
+    servers: [{ id: REALM, name: 'Cozy', url: REALM, token: 'expired-realm-token', membersOnline: 0, unread: 0, mention: 0 }],
+    rawSyncedServers: [{ url: `${REALM}/`, name: 'Cozy', token: 'expired-realm-token' }],
+  });
+  mockPost.mockResolvedValueOnce({ data: { token: 'fresh-realm-token' } });
+  const refreshed = await useServerStore.getState().refreshCentralRealmToken(REALM);
+  expect(refreshed).toBe('fresh-realm-token');
+  expect(mockCentralPost).toHaveBeenCalledWith('/api/login/realm-assertion', { serverUrl: REALM });
+  expect(mockPost).toHaveBeenCalledWith(`${REALM}/api/auth/central`, { token: 'realm-assertion' }, expect.anything());
+  expect(useServerStore.getState().servers[0].token).toBe('fresh-realm-token');
+  expect(useServerStore.getState().rawSyncedServers[0].token).toBe('fresh-realm-token');
+});
+
+test('Central revocation or an account switch cannot refresh a Realm credential', async () => {
+  useServerStore.setState({
+    servers: [{ id: REALM, name: 'Cozy', url: REALM, token: 'bounded-token', membersOnline: 0, unread: 0, mention: 0 }],
+  });
+  mockCentralPost.mockRejectedValueOnce(httpError(401));
+  expect(await useServerStore.getState().refreshCentralRealmToken(REALM)).toBeNull();
+  expect(mockPost).not.toHaveBeenCalled();
+  expect(useServerStore.getState().servers[0].token).toBe('bounded-token');
+
+  mockCentralPost.mockImplementationOnce(async () => {
+    mockAuth = { user: { id: 'B', accountType: 'central' }, token: 'token-B', syncKey: 'key-B' };
+    return { data: { token: 'realm-assertion', audience: REALM } };
+  });
+  expect(await useServerStore.getState().refreshCentralRealmToken(REALM)).toBeNull();
+  expect(mockPost).not.toHaveBeenCalled();
+  expect(useServerStore.getState().servers[0].token).toBe('bounded-token');
+});
+
+test('a stale refresh cannot block a new session for the same Central account', async () => {
+  useServerStore.setState({
+    servers: [{ id: REALM, name: 'Cozy', url: REALM, token: 'old-token', membersOnline: 0, unread: 0, mention: 0 }],
+  });
+  let finishOldAssertion!: (value: { data: { token: string; audience: string } }) => void;
+  mockCentralPost.mockImplementationOnce(() => new Promise((resolve) => { finishOldAssertion = resolve; }));
+  const stale = useServerStore.getState().refreshCentralRealmToken(REALM);
+
+  invalidateAccountSession();
+  mockCentralPost.mockResolvedValueOnce({ data: { token: 'new-assertion', audience: REALM } });
+  mockPost.mockResolvedValueOnce({ data: { token: 'new-session-realm-token' } });
+  const fresh = useServerStore.getState().refreshCentralRealmToken(REALM);
+  finishOldAssertion({ data: { token: 'old-assertion', audience: REALM } });
+
+  expect(await stale).toBeNull();
+  expect(await fresh).toBe('new-session-realm-token');
+  expect(mockCentralPost).toHaveBeenCalledTimes(2);
+  expect(mockPost).toHaveBeenCalledTimes(1);
+  expect(useServerStore.getState().servers[0].token).toBe('new-session-realm-token');
+});
+
 test('a realm already in the list is just opened', async () => {
   useServerStore.setState({ servers: [{ id: REALM, name: 'Cozy', url: REALM, token: 't', membersOnline: 0, unread: 0, mention: 0 }] });
   await useServerStore.getState().addServer(`${REALM}/`);

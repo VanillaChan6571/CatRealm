@@ -16,6 +16,7 @@ export type DMConversationSlice = {
   dmViewOpen: boolean;
   loading: boolean;
   error: string | null;
+  localCacheWarning: { conversationId: string; message: string } | null;
   initialized: boolean;
 
   init: () => Promise<void>;
@@ -39,6 +40,7 @@ export function createDMConversationSlice(set: DMSet, get: DMGet): DMConversatio
     dmViewOpen: false,
     loading: false,
     error: null,
+    localCacheWarning: null,
     initialized: false,
 
     init: async () => {

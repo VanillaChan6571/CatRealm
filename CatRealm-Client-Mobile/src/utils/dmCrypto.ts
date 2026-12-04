@@ -1,6 +1,5 @@
 import { AES } from '@stablelib/aes';
 import { GCM } from '@stablelib/gcm';
-import { hash as sha256 } from '@stablelib/sha256';
 import { SHA256 } from '@stablelib/sha256';
 import { hmac } from '@stablelib/hmac';
 import { getRandomBytes } from 'expo-crypto';
@@ -88,7 +87,7 @@ export function utf8ToBytes(value: string): Uint8Array {
   return new Uint8Array(bytes);
 }
 
-function bytesToUtf8(bytes: Uint8Array): string {
+export function bytesToUtf8(bytes: Uint8Array): string {
   const Decoder = globalThis.TextDecoder;
   if (Decoder) return new Decoder().decode(bytes);
 
@@ -118,10 +117,6 @@ function bytesToUtf8(bytes: Uint8Array): string {
   return chars.join('');
 }
 
-function deriveConversationKey(conversationId: string): Uint8Array {
-  return sha256(utf8ToBytes(conversationId));
-}
-
 export type DMV2Payload = {
   v: 2;
   alg: 'aes-256-gcm';
@@ -145,21 +140,6 @@ function deriveV2ConversationKey(conversationSecretBase64: string, conversationI
   return hmac(SHA256, prk, concatBytes(utf8ToBytes('catrealm:dm:v2'), new Uint8Array([1])));
 }
 
-export function verifyDMPayload(encryptedPayload: string): boolean {
-  try {
-    const payload = JSON.parse(encryptedPayload);
-    return !!(
-      payload &&
-      typeof payload.content === 'string' &&
-      typeof payload.iv === 'string' &&
-      typeof payload.nonce === 'number' &&
-      typeof payload.timestamp === 'number'
-    );
-  } catch {
-    return false;
-  }
-}
-
 export function verifyDMV2Payload(encryptedPayload: string): boolean {
   try {
     const payload = JSON.parse(encryptedPayload) as Partial<DMV2Payload>;
@@ -174,48 +154,9 @@ export function verifyDMV2Payload(encryptedPayload: string): boolean {
   }
 }
 
-export function getDMPayloadVersion(encryptedPayload: string): 1 | 2 | null {
+export function getDMPayloadVersion(encryptedPayload: string): 2 | null {
   if (verifyDMV2Payload(encryptedPayload)) return 2;
-  if (verifyDMPayload(encryptedPayload)) return 1;
   return null;
-}
-
-export async function encryptDM(
-  plaintext: string,
-  _syncKey: string,
-  conversationId: string,
-): Promise<string> {
-  const cipher = new AES(deriveConversationKey(conversationId));
-  const gcm = new GCM(cipher);
-  const iv = getRandomBytes(12);
-  const sealed = gcm.seal(iv, utf8ToBytes(plaintext));
-  gcm.clean();
-  cipher.clean();
-
-  return JSON.stringify({
-    content: bytesToBase64(sealed),
-    iv: bytesToBase64(iv),
-    nonce: Date.now(),
-    timestamp: Math.floor(Date.now() / 1000),
-  });
-}
-
-export async function decryptDM(
-  encryptedPayload: string,
-  _syncKey: string,
-  conversationId: string,
-): Promise<string> {
-  if (!verifyDMPayload(encryptedPayload)) throw new Error('Invalid encrypted payload');
-
-  const payload = JSON.parse(encryptedPayload) as { content: string; iv: string };
-  const cipher = new AES(deriveConversationKey(conversationId));
-  const gcm = new GCM(cipher);
-  const opened = gcm.open(base64ToBytes(payload.iv), base64ToBytes(payload.content));
-  gcm.clean();
-  cipher.clean();
-
-  if (!opened) throw new Error('Failed to decrypt message');
-  return bytesToUtf8(opened);
 }
 
 export async function encryptDMV2(

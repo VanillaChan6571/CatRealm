@@ -31,7 +31,6 @@ vi.mock('../../normalizers/dmNormalizers', () => ({
 }));
 vi.mock('../../dm/dmHelpers', () => ({
   getAuthHeader: () => ({}),
-  getSyncKey: () => 'sync-key',
   localReadFloorByConversation: new Map(),
 }));
 vi.mock('../../notifications/notificationStore', () => ({

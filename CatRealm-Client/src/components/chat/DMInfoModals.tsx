@@ -1,9 +1,11 @@
 import { LockClosedIcon } from '@heroicons/react/24/outline';
+import type { DMEncryptionState } from '../../messaging/crypto/dmKeyStore';
 
 type DMEncryptionInfoModalProps = {
   open: boolean;
   onClose: () => void;
   retentionDays: number;
+  encryptionState?: DMEncryptionState;
 };
 
 type DMRetentionSettingsModalProps = {
@@ -25,7 +27,7 @@ function formatRetentionLabel(retentionDays: number): string {
   return `${retentionDays} days`;
 }
 
-export function DMEncryptionInfoModal({ open, onClose, retentionDays }: DMEncryptionInfoModalProps) {
+export function DMEncryptionInfoModal({ open, onClose, retentionDays, encryptionState }: DMEncryptionInfoModalProps) {
   if (!open) return null;
 
   return (
@@ -40,7 +42,12 @@ export function DMEncryptionInfoModal({ open, onClose, retentionDays }: DMEncryp
           </div>
           <div>
             <h2 className="text-xl font-bold text-text-primary">Message Encryption</h2>
-            <p className="text-sm text-text-muted">Your messages are protected</p>
+            <p className="text-sm text-text-muted">
+              {encryptionState === 'synced' ? 'New messages use end-to-end encryption'
+                : encryptionState === 'locked' ? 'V2 is active, but this device is waiting for its key'
+                  : encryptionState === 'pending' ? 'End-to-end encryption is not active yet'
+                    : 'Checking this conversation’s encryption status'}
+            </p>
           </div>
         </div>
 
@@ -50,11 +57,11 @@ export function DMEncryptionInfoModal({ open, onClose, retentionDays }: DMEncryp
               <svg className="w-5 h-5 text-emerald-400" fill="currentColor" viewBox="0 0 20 20">
                 <path fillRule="evenodd" d="M16.707 5.293a1 1 0 010 1.414l-8 8a1 1 0 01-1.414 0l-4-4a1 1 0 011.414-1.414L8 12.586l7.293-7.293a1 1 0 011.414 0z" clipRule="evenodd" />
               </svg>
-              True End-to-End Encryption
+              V2 Message Encryption
             </h3>
             <p className="text-sm leading-relaxed">
-              Messages are encrypted with <strong>AES-256-GCM</strong> entirely on your device before leaving it.
-              Only the intended recipients can decrypt them — CatRealm's servers never see plaintext.
+              Messages sent after V2 activation are encrypted with <strong>AES-256-GCM</strong> on the sending device.
+              Only devices holding the V2 conversation key can decrypt those messages. New sends wait until both participants have a trusted device.
             </p>
           </div>
 
@@ -66,9 +73,8 @@ export function DMEncryptionInfoModal({ open, onClose, retentionDays }: DMEncryp
               Device Key Exchange
             </h3>
             <p className="text-sm leading-relaxed">
-              Each device holds a unique <strong>X25519</strong> key pair. When a conversation starts, a shared secret is
-              generated and wrapped individually for every trusted device using an ephemeral Diffie-Hellman exchange — so
-              only your devices can unwrap it.
+              Each device holds a unique <strong>X25519</strong> key pair. When V2 activates, a conversation secret is
+              generated and wrapped individually for trusted devices using an ephemeral Diffie-Hellman exchange.
             </p>
           </div>
 
@@ -87,9 +93,8 @@ export function DMEncryptionInfoModal({ open, onClose, retentionDays }: DMEncryp
 
           <div className="bg-emerald-900/50 rounded-lg p-4 border border-emerald-600/50">
             <p className="text-xs text-emerald-200 leading-relaxed">
-              <strong className="text-emerald-200">Security note:</strong> The server stores only encrypted ciphertext and
-              public key metadata. Your private keys never leave your device, so neither CatRealm nor anyone with server
-              access can read your messages.
+              <strong className="text-emerald-200">Security note:</strong> Older V1 DM text was deleted during the V2 cutover.
+              Legacy attachment files may still be readable by Central; check each file&apos;s protection before sharing sensitive content.
             </p>
           </div>
         </div>

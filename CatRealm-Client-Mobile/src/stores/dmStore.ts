@@ -12,7 +12,7 @@ import type { DMConversation, DMMessage, DMReaction, MessageAttachment } from '@
 import { createAuthenticatedApi } from '@/lib/api';
 import { useAuthStore } from '@/stores/authStore';
 import { usePresenceStore } from '@/stores/presenceStore';
-import { encryptDM, encryptDMV2, getDMPayloadVersion } from '@/utils/dmCrypto';
+import { encryptDMV2, getDMPayloadVersion } from '@/utils/dmCrypto';
 import { fetchDMKeyManifest, getLocalConversationSecret, loadConversationSecretForCurrentDevice, scheduleTrustedDeviceKeySync } from '@/lib/dmKeyStore';
 import { encryptNotificationPreviewForDevice } from '@/lib/notificationPreviewCrypto';
 import { dmContextPreviewText } from '@/lib/dmContext';
@@ -20,11 +20,21 @@ import { getConversationSecretForSend } from '@/lib/dmKeyStore';
 import { createDMKeyBatchLoader, decodeDMPayload } from '@/lib/decodeDMPayload';
 import { debugLog } from '@/lib/debugLog';
 import { appendFormDataFile } from '@/lib/formData';
+import { encryptDmAttachment } from '@/lib/dmAttachmentCrypto';
+import type { File as ExpoFile } from 'expo-file-system';
 import { buildSafetyMessageMetadata } from '@/lib/safetyMetadata';
 import { captureAccountSession } from '@/lib/accountSession';
 import { canSendDM } from '@/lib/dmRequests';
 import { mergeDMMessagePage } from '@/lib/dmMessageCache';
 import { useBlockedUsersStore } from './blockedUsersStore';
+
+function dmWriteError(error: unknown, fallback: string): Error {
+  const response = (error as { response?: { status?: number; data?: { error?: unknown; message?: unknown } } })?.response;
+  const serverMessage = response?.data?.error ?? response?.data?.message;
+  if (typeof serverMessage === 'string' && serverMessage.trim()) return new Error(serverMessage.trim().slice(0, 300));
+  if (typeof response?.status === 'number') return new Error(`The server could not complete this DM (HTTP ${response.status}). Please retry.`);
+  return error instanceof Error && error.message ? error : new Error(fallback);
+}
 
 /** File picked on-device, sent as multipart alongside the encrypted payload. */
 export type DmLocalAttachment = {
@@ -106,6 +116,16 @@ function normalizeDmMessageType(message: ServerDMMessage): 'user' | 'system' {
 }
 
 function normalizeSystemText(message: ServerDMMessage, currentUserId?: string): string {
+  const systemType = message.system_type ?? message.systemType;
+  if (systemType === 'dm_e2ee_upgraded') {
+    return 'This DM began using V2 end-to-end encryption.';
+  }
+  if (systemType === 'dm_v1_history_deleted') {
+    const count = normalizeSystemData(message)?.deletedCount;
+    if (typeof count === 'number' && Number.isSafeInteger(count) && count >= 0) {
+      return `${count} older V1 ${count === 1 ? 'message was' : 'messages were'} deleted during the V2 encryption migration.`;
+    }
+  }
   const text = message.system_text ?? message.systemText ?? message.content ?? message.text;
   if (typeof text === 'string' && text.trim()) return text;
   const data = normalizeSystemData(message);
@@ -114,15 +134,13 @@ function normalizeSystemText(message: ServerDMMessage, currentUserId?: string): 
     : typeof data?.actorUsername === 'string' && data.actorUsername
       ? data.actorUsername
       : 'Someone';
-  switch (message.system_type ?? message.systemType) {
+  switch (systemType) {
     case 'call_declined': return `${actor} declined the call`;
     case 'call_cancelled': return data?.actorUserId === currentUserId ? 'Call cancelled' : 'Missed call';
     case 'call_ended': {
       const duration = typeof data?.duration === 'number' ? data.duration : null;
       return duration === null ? 'Call ended' : `Call ended • ${formatCallDuration(duration)}`;
     }
-    case 'dm_e2ee_upgraded':
-      return 'This DM is now encrypted and keys have been synced to account holders.';
     case 'central_limit_warning':
       return (typeof data?.warningText === 'string' && data.warningText)
         ? data.warningText
@@ -173,21 +191,19 @@ function normalizeCreatedAt(message: ServerDMMessage): number {
 
 async function decodeMessageText(
   message: ServerDMMessage,
-  syncKey: string | null,
   conversationId: string,
   currentUserId?: string,
   loadSecret?: (conversationId: string, keyVersion: number) => Promise<string | null>,
 ): Promise<string> {
   if (normalizeDmMessageType(message) === 'system') return normalizeSystemText(message, currentUserId);
   const encryptedPayload = message.encrypted_payload ?? message.encryptedPayload;
-  if (typeof encryptedPayload !== 'string' || !encryptedPayload) return message.text ?? '';
-  return decodeDMPayload(encryptedPayload, syncKey, conversationId, loadSecret);
+  if (typeof encryptedPayload !== 'string' || !encryptedPayload) throw new Error('Missing encrypted DM payload');
+  return decodeDMPayload(encryptedPayload, conversationId, loadSecret);
 }
 
 async function mapServerMessage(
   message: ServerDMMessage,
   conversationId: string,
-  syncKey: string | null,
   currentUserId: string | undefined,
   loadSecret?: (conversationId: string, keyVersion: number) => Promise<string | null>,
 ): Promise<DMMessage> {
@@ -197,7 +213,7 @@ async function mapServerMessage(
     conversationId: serverConversationId,
     senderId: message.sender_id ?? message.senderId ?? '',
     recipientId: message.recipient_id ?? message.recipientId ?? '',
-    text: await decodeMessageText(message, syncKey, serverConversationId, currentUserId, loadSecret),
+    text: await decodeMessageText(message, serverConversationId, currentUserId, loadSecret),
     messageType: normalizeDmMessageType(message),
     systemType: message.system_type ?? message.systemType ?? null,
     systemData: normalizeSystemData(message),
@@ -316,7 +332,7 @@ export const useDMStore = create<DMState>((set, get) => ({
     if (!conversationId) return;
     try {
       const auth = useAuthStore.getState();
-      const dmMessage = await mapServerMessage(message, conversationId, auth.syncKey, auth.user?.id);
+      const dmMessage = await mapServerMessage(message, conversationId, auth.user?.id);
       const currentUserId = auth.user?.id;
       const isActiveConversation = get().activeConversationId === dmMessage.conversationId;
 
@@ -452,7 +468,6 @@ export const useDMStore = create<DMState>((set, get) => ({
           mapped.push(await mapServerMessage(
             message,
             res.data.conversationId,
-            auth.syncKey,
             auth.user?.id,
             loadSecretOnce,
           ));
@@ -564,23 +579,28 @@ export const useDMStore = create<DMState>((set, get) => ({
     const convo = get().conversations.find((c) => c.id === conversationId);
     if (!convo) {
       debugLog('dmStore', 'send-failed', { conversationId, reason: 'conversation-not-loaded' });
-      return false;
+      throw new Error('Conversation is not loaded. Reopen it and try again.');
     }
-    if (convo.readOnly || convo.conversationKind === 'official_system') return false;
+    if (convo.readOnly || convo.conversationKind === 'official_system') throw new Error('This conversation is read-only.');
     const auth = captureAccountSession();
     const api = createAuthenticatedApi();
-    if (!canSendDM(convo, useBlockedUsersStore.getState().isBlocked(convo.otherUserId))) return false;
-    if (!auth.syncKey) {
-      debugLog('dmStore', 'send-failed', { conversationId, reason: 'no-sync-key' });
-      return false;
-    }
+    if (!canSendDM(convo, useBlockedUsersStore.getState().isBlocked(convo.otherUserId))) throw new Error('This conversation is not accepting messages.');
     const files = attachments ?? [];
+    const encryptedTempFiles: ExpoFile[] = [];
+    let sendAttempted = false;
+    let acceptedByServer = false;
     try {
       const provisioned = await getConversationSecretForSend(convo.id);
-      const encryptedPayload = provisioned
-        ? await encryptDMV2(text, provisioned.secret, convo.id, provisioned.keyVersion)
-        : await encryptDM(text, auth.syncKey, convo.id);
+      if (!provisioned) throw new Error('Secure messaging is not ready. Both participants need an approved device before sending.');
+      const encryptedPayload = await encryptDMV2(text, provisioned.secret, convo.id, provisioned.keyVersion);
       const manifest = await fetchDMKeyManifest(convo.id);
+      if (files.length > 0 && manifest.attachmentEncryptionV1Enabled !== true) {
+        throw new Error('Encrypted DM attachments are not enabled yet. Your file was not uploaded.');
+      }
+      const encryptAttachments = files.length > 0;
+      if (encryptAttachments && manifest.devices.some((device) => device.dmTrustState === 'trusted' && device.dmPublicKey && !device.dmAttachmentE2eeV1)) {
+        throw new Error('A trusted device in this DM needs an update before encrypted files can be sent.');
+      }
       const previewTargets = manifest.devices.filter((device) =>
         device.userId === convo.otherUserId && device.dmTrustState === 'trusted' && device.pushCapable && device.notificationPublicKey
       );
@@ -600,38 +620,44 @@ export const useDMStore = create<DMState>((set, get) => ({
 
       let res;
       if (files.length > 0) {
-        // Mirror desktop dmOperationsSlice: multipart straight to the DM send
-        // endpoint; central stores/compresses the file itself.
         const formData = new FormData();
         formData.append('encryptedPayload', encryptedPayload);
         formData.append('safetyMetadata', JSON.stringify(safetyMetadata));
         formData.append('notificationPreviewEnvelopes', JSON.stringify(notificationPreviewEnvelopes));
+        const attachmentIds: string[] = [];
         for (const file of files) {
-          await appendFormDataFile(formData, 'attachment', {
-            uri: file.uri,
-            name: file.name,
-            type: file.mime,
-          });
+          const encrypted = await encryptDmAttachment(file, provisioned.secret, convo.id, provisioned.keyVersion);
+          encryptedTempFiles.push(encrypted.file);
+          attachmentIds.push(encrypted.attachmentId);
+          appendFormDataFile(formData, 'attachment', { uri: encrypted.file.uri, name: encrypted.file.name, type: 'application/octet-stream' });
+        }
+        if (encryptAttachments) {
+          formData.append('attachmentEncryptionVersion', '1');
+          formData.append('attachmentIds', JSON.stringify(attachmentIds));
         }
         const nsfwTags = files.some((file) => file.isNsfw) ? ['nsfw'] : [];
         if (nsfwTags.length > 0) formData.append('nsfwTags', JSON.stringify(nsfwTags));
         if (options?.voiceExpiresAt != null) formData.append('voiceExpiresAt', String(options.voiceExpiresAt));
-        if (!auth.isCurrent()) return false;
+        if (!auth.isCurrent()) throw new Error('Account changed. Please retry from the current account.');
+        sendAttempted = true;
         res = await api.post<ServerDMMessage>(
           `/api/dms/${convo.otherUserId}/send`,
           formData,
           { headers: { 'Content-Type': 'multipart/form-data' } },
         );
       } else {
-        if (!auth.isCurrent()) return false;
+        if (!auth.isCurrent()) throw new Error('Account changed. Please retry from the current account.');
+        sendAttempted = true;
         res = await api.post<ServerDMMessage>(`/api/dms/${convo.otherUserId}/send`, {
           encryptedPayload,
           notificationPreviewEnvelopes,
           safetyMetadata,
         });
       }
-      const dmMessage = await mapServerMessage(res.data, convo.id, auth.syncKey, auth.user?.id);
-      if (!auth.isCurrent()) return false;
+      acceptedByServer = true;
+      if (!auth.isCurrent()) return true;
+      const dmMessage = await mapServerMessage(res.data, convo.id, auth.user?.id);
+      if (!auth.isCurrent()) return true;
       get().appendMessage(dmMessage.conversationId, dmMessage);
       await get().fetchConversations();
       return true;
@@ -639,13 +665,22 @@ export const useDMStore = create<DMState>((set, get) => ({
       const status = err && typeof err === 'object' && 'response' in err
         ? (err as { response?: { status?: number; data?: unknown } }).response?.status
         : undefined;
-      debugLog('dmStore', 'send-failed', {
+      debugLog('dmStore', acceptedByServer ? 'send-local-sync-failed' : 'send-failed', {
         conversationId,
         status,
         message: err instanceof Error ? err.message : String(err),
         stackHead: err instanceof Error ? err.stack?.split('\n').slice(0, 3).join(' | ') : undefined,
       });
-      return false;
+      if (acceptedByServer) {
+        if (auth.isCurrent()) void get().fetchMessages(convo.id).catch(() => {});
+        return true;
+      }
+      if (sendAttempted && status === undefined) {
+        throw new Error('Delivery could not be confirmed. Check this conversation before trying again.');
+      }
+      throw dmWriteError(err, 'Your message could not be delivered. Please retry.');
+    } finally {
+      for (const file of encryptedTempFiles) { try { file.delete(); } catch { /* Cache cleanup is best effort. */ } }
     }
   },
 
@@ -699,7 +734,7 @@ export const useDMStore = create<DMState>((set, get) => ({
         if (!pin?.message) continue;
         let message: DMMessage;
         try {
-          message = await mapServerMessage(pin.message, conversationId, auth.syncKey, auth.user?.id);
+          message = await mapServerMessage(pin.message, conversationId, auth.user?.id);
         } catch {
           // Text is the only field inside the encrypted body; keep server metadata.
           message = {
@@ -803,14 +838,10 @@ export const useDMStore = create<DMState>((set, get) => ({
     }
     if (!targetMessage) return;
 
-    const syncKey = useAuthStore.getState().syncKey;
-    if (!syncKey) return;
-
     try {
       const provisioned = await getConversationSecretForSend(targetMessage.conversationId);
-      const encryptedPayload = provisioned
-        ? await encryptDMV2(trimmed, provisioned.secret, targetMessage.conversationId, provisioned.keyVersion)
-        : await encryptDM(trimmed, syncKey, targetMessage.conversationId);
+      if (!provisioned) throw new Error('Secure messaging is not ready. Both participants need an approved device before editing.');
+      const encryptedPayload = await encryptDMV2(trimmed, provisioned.secret, targetMessage.conversationId, provisioned.keyVersion);
       await createAuthenticatedApi().patch(`/api/dms/${messageId}`, { encryptedPayload });
 
       set((s) => {
@@ -825,8 +856,8 @@ export const useDMStore = create<DMState>((set, get) => ({
         }
         return { messages: next };
       });
-    } catch {
-      // ignore
+    } catch (error) {
+      throw dmWriteError(error, 'This message could not be edited. Please retry.');
     }
   },
 

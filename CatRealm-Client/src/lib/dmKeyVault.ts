@@ -10,6 +10,7 @@ const VAULT_DB_PREFIX = 'catrealm-dm-key-vault-';
 const LEGACY_PREFIX = 'catrealm.dm-conversation-secret.';
 const LEGACY_OWNER = 'catrealm.dm-conversation-secret-owner';
 const LEGACY_DEVICE = 'catrealm.dm-conversation-secret-device';
+const LEGACY_NOTICE_DISMISSED = 'catrealm.dm-legacy-notice-dismissed';
 const SCHEMA = 1;
 const encoder = new TextEncoder();
 
@@ -208,13 +209,37 @@ async function decrypt(vault: OpenVault, record: EncryptedRecord): Promise<strin
 // Older clients stamped a single owner/device marker when signing out, after
 // plaintext keys from several accounts could already be mixed in one origin.
 // Even matching markers are not proof that every entry belongs to this account.
-export function refreshLegacyDMKeyNotice() {
-  for (let index = 0; index < localStorage.length; index++) {
-    if (localStorage.key(index)?.startsWith(LEGACY_PREFIX)) {
-      warn('Old plaintext DM key copies need review. They were kept; current DM encryption is separate.', 'legacy');
-      return;
-    }
+function legacyKeyNames(): string[] {
+  return Array.from({ length: localStorage.length }, (_, index) => localStorage.key(index))
+    .filter((key): key is string => !!key && key.startsWith(LEGACY_PREFIX)).sort();
+}
+
+// This is only a reminder change detector, not proof of key ownership. Hash
+// values so an old tab replacing an entry re-raises the notice without saving
+// another plaintext copy.
+function legacyNoticeSignature(keys: string[]): string {
+  let hash = 0xcbf29ce484222325n;
+  for (const key of keys) {
+    const bytes = encoder.encode(`${key}\0${localStorage.getItem(key) ?? ''}\0`);
+    for (const byte of bytes) hash = BigInt.asUintN(64, (hash ^ BigInt(byte)) * 0x100000001b3n);
   }
+  return `${keys.length}:${hash.toString(16)}`;
+}
+
+export function refreshLegacyDMKeyNotice() {
+  const keys = legacyKeyNames();
+  if (keys.length && localStorage.getItem(LEGACY_NOTICE_DISMISSED) !== legacyNoticeSignature(keys)) {
+    warn('This installation still has old plaintext DM key copies. Current DMs can work normally; review or keep the copies for recovery.', 'legacy');
+  } else if (useDMVaultStatus.getState().issue === 'legacy') {
+    clearWarning();
+  }
+}
+
+export function dismissLegacyDMKeyNotice() {
+  const keys = legacyKeyNames();
+  if (!keys.length) return;
+  localStorage.setItem(LEGACY_NOTICE_DISMISSED, legacyNoticeSignature(keys));
+  refreshLegacyDMKeyNotice();
 }
 
 type LegacyMarkerState = 'missing' | 'matches' | 'different';
@@ -233,8 +258,7 @@ export function getLegacyDMKeyDiagnostics(): LegacyDMKeyDiagnostics | null {
   const selected = { userId: activeUser.id, deviceId: getLocalDeviceId() };
   const marker = (value: string | null, expected: string): LegacyMarkerState =>
     value == null ? 'missing' : value === expected ? 'matches' : 'different';
-  const keys = Array.from({ length: localStorage.length }, (_, index) => localStorage.key(index))
-    .filter((key): key is string => !!key && key.startsWith(LEGACY_PREFIX));
+  const keys = legacyKeyNames();
   let plausibleKeys = 0;
   for (const key of keys) {
     const match = key.slice(LEGACY_PREFIX.length).match(/^(.+)\.(\d+)$/);
@@ -253,6 +277,114 @@ export function getLegacyDMKeyDiagnostics(): LegacyDMKeyDiagnostics | null {
     deviceMarker: marker(localStorage.getItem(LEGACY_DEVICE), selected.deviceId),
     sessionMarker: marker(sessionOwner, selected.userId),
   };
+}
+
+export type LegacyDMConversationReview = {
+  entries: number;
+  matches: { username: string; entries: number }[];
+  unidentified: number;
+};
+
+// The server only lists conversations belonging to the signed-in account.
+// Match legacy storage names against that list without reading or sending key
+// values. A match identifies the conversation named by an entry, not who saved it.
+export async function reviewLegacyDMConversations(): Promise<LegacyDMConversationReview> {
+  const selected = useAuthStore.getState();
+  const sessionId = selected.token ? decodeToken(selected.token)?.sid : null;
+  if (selected.user?.accountType !== 'central' || !selected.token || typeof sessionId !== 'string') {
+    throw new Error('Sign in to Central before checking old DM keys.');
+  }
+  const keys = legacyKeyNames();
+  if (!keys.length) return { entries: 0, matches: [], unidentified: 0 };
+
+  const response = await createAuthenticatedApi().get<Array<{ id: string; otherUsername: string }>>('/api/dms/conversations');
+  const currentSession = useAuthStore.getState();
+  if (currentSession.user?.id !== selected.user.id || currentSession.user.accountType !== 'central'
+    || decodeToken(currentSession.token ?? '')?.sid !== sessionId) {
+    throw new Error('Account changed during the old DM key check. Run it again for the current account.');
+  }
+  const authorized = new Map(response.data.map((conversation) => [conversation.id, conversation.otherUsername]));
+  const matches = new Map<string, { username: string; entries: number }>();
+  let unidentified = 0;
+  for (const key of keys) {
+    const match = key.slice(LEGACY_PREFIX.length).match(/^(.+)\.(\d+)$/);
+    const username = match ? authorized.get(match[1]) : null;
+    if (!username) { unidentified++; continue; }
+    const existing = matches.get(match![1]);
+    if (existing) existing.entries++;
+    else matches.set(match![1], { username, entries: 1 });
+  }
+  return { entries: keys.length, matches: [...matches.values()].sort((a, b) => a.username.localeCompare(b.username)), unidentified };
+}
+
+export type LegacyDMKeyMigrationResult = { secured: number; remaining: number };
+
+export async function secureVerifiedLegacyDMKeys(): Promise<LegacyDMKeyMigrationResult> {
+  const selected = context();
+  if (!selected) throw new Error('Sign in to Central on this device before securing old DM keys.');
+  const vault = await ensureDMVaultReady();
+  const selectedGeneration = generation;
+  const assertCurrent = () => {
+    const active = context();
+    if (generation !== selectedGeneration || active?.userId !== selected.userId
+      || active.deviceId !== selected.deviceId || active.sessionId !== selected.sessionId) {
+      throw new Error('Account changed during the old DM key check. Run it again for the current account.');
+    }
+  };
+  assertCurrent();
+  if (!vault) throw new Error('Open the encrypted DM vault before securing old keys.');
+  const response = await createAuthenticatedApi().get<Array<{ id: string; otherUserId: string }>>('/api/dms/conversations');
+  assertCurrent();
+  const authorized = new Set(response.data.map((conversation) => conversation.id));
+  let secured = 0;
+  for (const storageKey of legacyKeyNames()) {
+    assertCurrent();
+    const match = storageKey.slice(LEGACY_PREFIX.length).match(/^(.+)\.(\d+)$/);
+    const keyVersion = Number(match?.[2]);
+    const raw = localStorage.getItem(storageKey);
+    if (!match || !authorized.has(match[1]) || !Number.isSafeInteger(keyVersion) || keyVersion < 1 || !raw) continue;
+    let secret: string;
+    try {
+      const bytes = fromB64(raw);
+      if (bytes.length !== 32) continue;
+      secret = b64(bytes);
+    } catch { continue; }
+    const key = entryKey(match[1], keyVersion);
+    const existing = vault.cache.get(key);
+    if (existing && existing !== secret) continue;
+    if (!existing) {
+      // A message in history can be encrypted with a stale key. Compare the
+      // copy to this device's active wrapped key instead; the read-only helper
+      // does not write or sync a candidate key before we verify equality.
+      let activeSecret: string | null;
+      try {
+        const { fetchActiveConversationSecretForCurrentDevice } = await import('../messaging/crypto/dmKeyStore');
+        activeSecret = await fetchActiveConversationSecretForCurrentDevice(match[1], keyVersion);
+      } catch {
+        assertCurrent();
+        continue;
+      }
+      assertCurrent();
+      if (activeSecret !== secret) continue;
+    }
+    assertCurrent();
+    try {
+      if (!existing) await saveVaultConversationSecret(match[1], keyVersion, secret);
+      assertCurrent();
+      const record = await vault.db.get('secrets', key);
+      if (!record || await decrypt(vault, record) !== secret) continue;
+      assertCurrent();
+      // A second tab may have replaced this entry while verification ran.
+      if (localStorage.getItem(storageKey) !== raw) continue;
+      localStorage.removeItem(storageKey);
+      secured++;
+    } catch {
+      assertCurrent();
+      // Preserve the plaintext copy if the encrypted write or readback failed.
+    }
+  }
+  refreshLegacyDMKeyNotice();
+  return { secured, remaining: legacyKeyNames().length };
 }
 
 export type DMVaultAudit = {
@@ -388,9 +520,14 @@ export function lockDMVault(broadcast = true) {
   volatile.clear();
   volatileOwner = null;
   clearWarning();
+  refreshLegacyDMKeyNotice();
 }
 if (typeof window !== 'undefined') {
   window.addEventListener('storage', (event) => {
+    if (event.key?.startsWith(LEGACY_PREFIX) || event.key === LEGACY_NOTICE_DISMISSED) {
+      refreshLegacyDMKeyNotice();
+      return;
+    }
     if (event.key === 'catrealm.device-id') { lockDMVault(false); return; }
     if (event.key !== 'catrealm_session') return;
     const active = current ?? volatileOwner ?? context();

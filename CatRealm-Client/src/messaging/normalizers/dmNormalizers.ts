@@ -1,5 +1,5 @@
 import type { DMReaction, MessageAttachment } from '../../types';
-import { decryptDM, decryptDMV2, getDMPayloadVersion } from '../crypto/dmCrypto';
+import { decryptDMV2, getDMPayloadVersion } from '../crypto/dmCrypto';
 import { loadConversationSecretForCurrentDevice } from '../crypto/dmKeyStore';
 
 function asRecord(value: unknown): Record<string, unknown> {
@@ -65,6 +65,9 @@ export function normalizeDmServerAttachments(raw: unknown): MessageAttachment[] 
     const thumbnail_url = typeof a.thumbnail_url === 'string' ? a.thumbnail_url : null;
     return {
       url: typeof a.url === 'string' ? a.url : '',
+      encrypted: a.encrypted === true,
+      attachmentId: typeof a.attachmentId === 'string' ? a.attachmentId : null,
+      keyVersion: typeof a.keyVersion === 'number' ? a.keyVersion : null,
       type,
       mime: type,
       size: typeof a.size === 'number' ? a.size : null,
@@ -85,21 +88,17 @@ export function normalizeDmNsfwTags(raw: unknown): string[] {
     .filter(Boolean);
 }
 
-export async function decodeDmMessageText(raw: unknown, syncKey: string | null, conversationId: string): Promise<string> {
+export async function decodeDmMessageText(raw: unknown, conversationId: string): Promise<string> {
   if (normalizeDmMessageType(raw) === 'system') {
     return normalizeDmSystemText(raw);
   }
-  if (!syncKey) {
-    throw new Error('No sync key available');
-  }
   const message = asRecord(raw);
   const encryptedPayload = message.encrypted_payload ?? message.encryptedPayload;
-  if (typeof encryptedPayload !== 'string' || !encryptedPayload) return '';
-  if (getDMPayloadVersion(encryptedPayload) === 2) {
-    const payload = JSON.parse(encryptedPayload) as { kid: number };
-    const secret = await loadConversationSecretForCurrentDevice(conversationId, payload.kid);
-    if (!secret) throw new Error('No v2 DM key available for this device');
-    return decryptDMV2(encryptedPayload, secret, conversationId);
+  if (typeof encryptedPayload !== 'string' || getDMPayloadVersion(encryptedPayload) !== 2) {
+    throw new Error('Unsupported DM payload version');
   }
-  return decryptDM(encryptedPayload, syncKey, conversationId);
+  const payload = JSON.parse(encryptedPayload) as { kid: number };
+  const secret = await loadConversationSecretForCurrentDevice(conversationId, payload.kid);
+  if (!secret) throw new Error('No v2 DM key available for this device');
+  return decryptDMV2(encryptedPayload, secret, conversationId);
 }

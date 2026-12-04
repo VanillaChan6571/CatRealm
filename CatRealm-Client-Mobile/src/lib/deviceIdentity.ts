@@ -162,21 +162,27 @@ async function getOrCreateDmPrivateKey(): Promise<Uint8Array> {
   return getOrCreateDevicePrivateKey(scopedDmPrivateKeyKey(), StorageKeys.deviceDmPrivateKey);
 }
 
-async function postDeviceRegistration(expectedUserId: string): Promise<string> {
+async function postDeviceRegistration(expectedUserId: string, expectedToken: string | null): Promise<string> {
+  const isCurrentSession = () => {
+    const current = useAuthStore.getState();
+    return current.user?.id === expectedUserId && (current.token ?? null) === expectedToken;
+  };
   const deviceId = await getLocalDeviceId();
+  if (!isCurrentSession()) throw new Error('Account changed during device registration');
   const [dmPrivateKey, notificationPrivateKey] = await Promise.all([
     getOrCreateDmPrivateKey(),
     getOrCreateNotificationPrivateKey(),
   ]);
-  if (currentUserId() !== expectedUserId) throw new Error('Account changed during device registration');
+  if (!isCurrentSession()) throw new Error('Account changed during device registration');
   await createAuthenticatedApi().post('/api/devices/register', {
     deviceId,
     deviceName: Platform.OS === 'ios' ? 'iPhone / iPad' : 'Android device',
     platform: Platform.OS === 'ios' ? 'ios' : 'android',
     dmPublicKey: bytesToBase64(x25519.getPublicKey(dmPrivateKey)),
     notificationPublicKey: bytesToBase64(x25519.getPublicKey(notificationPrivateKey)),
+    dmAttachmentE2eeV1: true,
   });
-  if (currentUserId() !== expectedUserId) throw new Error('Account changed during device registration');
+  if (!isCurrentSession()) throw new Error('Account changed during device registration');
   return deviceId;
 }
 
@@ -238,36 +244,59 @@ export async function getLocalDeviceId(): Promise<string> {
 const registrationPromises = new Map<string, Promise<string>>();
 let registeredAt = 0;
 let registeredForUser: string | null = null;
+let registeredForToken: string | null = null;
+let registeredDeviceId: string | null = null;
 const REGISTRATION_TTL_MS = 5 * 60 * 1000;
 
 export async function registerCurrentDevice(): Promise<string> {
-  const userId = currentUserId();
+  const auth = useAuthStore.getState();
+  const userId = auth.user?.id ?? null;
   if (!userId) throw new Error('No active account for device registration');
-  const pending = registrationPromises.get(userId);
-  if (pending) return pending;
-  if (registeredForUser === userId && Date.now() - registeredAt < REGISTRATION_TTL_MS) {
-    return getLocalDeviceId();
+  const token = auth.token ?? null;
+  const sessionKey = JSON.stringify([userId, token]);
+  const isCurrentSession = () => {
+    const current = useAuthStore.getState();
+    return current.user?.id === userId && (current.token ?? null) === token;
+  };
+  const pending = registrationPromises.get(sessionKey);
+  if (pending) {
+    const pendingId = await pending;
+    if (!isCurrentSession()) throw new Error('Account changed during device registration');
+    if (pendingId === await getLocalDeviceId()) return pendingId;
+    return registerCurrentDevice();
   }
   const task = (async () => {
     try {
+      const currentDeviceId = await getLocalDeviceId();
+      if (!isCurrentSession()) throw new Error('Account changed during device registration');
+      if (registeredForUser === userId && registeredForToken === token
+        && registeredDeviceId === currentDeviceId && Date.now() - registeredAt < REGISTRATION_TTL_MS) {
+        return currentDeviceId;
+      }
       let id: string;
       try {
-        id = await postDeviceRegistration(userId);
+        id = await postDeviceRegistration(userId, token);
       } catch (error) {
         if (!isDeviceIdReuseError(error)) throw error;
-        if (currentUserId() !== userId) throw new Error('Account changed during device registration');
+        if (!isCurrentSession()) throw new Error('Account changed during device registration');
         const nextDeviceId = await rotateCurrentAccountDeviceIdentity();
+        if (!isCurrentSession()) throw new Error('Account changed during device registration');
         await resetUnscopedDeviceId(nextDeviceId);
-        id = await postDeviceRegistration(userId);
+        id = await postDeviceRegistration(userId, token);
+      }
+      if (!isCurrentSession() || id !== await getLocalDeviceId()) {
+        throw new Error('Account or device changed during device registration');
       }
       registeredAt = Date.now();
       registeredForUser = userId;
+      registeredForToken = token;
+      registeredDeviceId = id;
       return id;
     } finally {
-      registrationPromises.delete(userId);
+      registrationPromises.delete(sessionKey);
     }
   })();
-  registrationPromises.set(userId, task);
+  registrationPromises.set(sessionKey, task);
   return task;
 }
 

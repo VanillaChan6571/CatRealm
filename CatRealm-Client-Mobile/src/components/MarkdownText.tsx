@@ -347,6 +347,7 @@ function parseBlocks(
         referencedAttachmentIndices.add(idx);
         const att = attachments?.[idx];
         if (!att) continue;
+        if (att.encrypted) continue; // DM ciphertext is opened only by SecureDMAttachments.
         const url = resolveAttachmentUrl(att, serverUrl);
         const thumbnailUrl = resolveAttachmentThumbnailUrl(att, serverUrl);
         blocks.push(classifyAttachment(att, url, thumbnailUrl));
@@ -361,6 +362,7 @@ function parseBlocks(
       if (referencedAttachmentIndices.has(i)) continue;
       const att = attachments[i];
       if (!att) continue;
+      if (att.encrypted) continue;
       const url = resolveAttachmentUrl(att, serverUrl);
       const thumbnailUrl = resolveAttachmentThumbnailUrl(att, serverUrl);
       blocks.push(classifyAttachment(att, url, thumbnailUrl));

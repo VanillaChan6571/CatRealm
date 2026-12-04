@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { ActivityIndicator, Animated, Modal, Pressable as RNPressable, ScrollView, StyleSheet, TextInput, View } from 'react-native';
+import { ActivityIndicator, Alert, Animated, Modal, Pressable as RNPressable, ScrollView, StyleSheet, TextInput, View } from 'react-native';
 import { CachedImage } from './CachedImage';
 import { realmScope } from '@/lib/imageCache';
 import AsyncStorage from '@react-native-async-storage/async-storage';
@@ -502,9 +502,13 @@ export function MessageActionSheet({
             onPress={async () => {
               const next = editDraft.trim();
               if (!next) return;
-              await onEdit?.(next);
-              setEditOpen(false);
-              onClose();
+              try {
+                await onEdit?.(next);
+                setEditOpen(false);
+                onClose();
+              } catch (error) {
+                Alert.alert(t('common.error'), error instanceof Error ? error.message : t('chat.sendFailedMsg'));
+              }
             }}
           >
             <Text variant="body" color={theme.colors.textOnAccent}>{t('common.save')}</Text>

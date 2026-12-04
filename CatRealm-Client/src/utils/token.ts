@@ -3,6 +3,7 @@ import type { ServerEntry, ServerFolder, ServerLayoutItem } from '../stores/serv
 
 const STORAGE_KEY = 'catrealm_session';
 const SERVERS_KEY = 'catrealm_servers';
+const CENTRAL_SERVERS_PREFIX = 'catrealm_central_servers_v1:';
 const ACTIVE_SERVER_KEY = 'catrealm_active_server';
 const LAST_CHANNELS_KEY = 'catrealm_last_channels';
 
@@ -53,6 +54,25 @@ export function loadServers(): ServerEntry[] {
 
 export function clearServers() {
   localStorage.removeItem(SERVERS_KEY);
+}
+
+export function saveCentralServers(userId: string, servers: ServerEntry[], layout: ServerLayoutItem[], folders: ServerFolder[]) {
+  localStorage.setItem(`${CENTRAL_SERVERS_PREFIX}${userId}`, JSON.stringify({ servers, layout, folders }));
+}
+
+export function loadCentralServers(userId: string): { servers: ServerEntry[]; layout: ServerLayoutItem[]; folders: ServerFolder[] } | null {
+  try {
+    const raw = localStorage.getItem(`${CENTRAL_SERVERS_PREFIX}${userId}`);
+    if (!raw) return null;
+    const value = JSON.parse(raw);
+    return Array.isArray(value.servers) && Array.isArray(value.layout) && Array.isArray(value.folders) ? value : null;
+  } catch {
+    return null;
+  }
+}
+
+export function clearCentralServers(userId: string) {
+  localStorage.removeItem(`${CENTRAL_SERVERS_PREFIX}${userId}`);
 }
 
 export function saveActiveServerUrl(url: string | null) {

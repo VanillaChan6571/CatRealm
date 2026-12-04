@@ -9,6 +9,7 @@ import { useVoiceStore } from '../stores/voiceStore';
 import { dispatchHoveredMessageShortcut } from '../messaging/chatlib/messageActions';
 import { isTauriDesktop } from '../lib/desktopCapture';
 import { getViewedChannelsSnapshot } from './useViewedChannels';
+import { markChannelRead } from './useMarkChannelReadWhileOpen';
 
 function isEditableTarget(target: EventTarget | null) {
   if (!(target instanceof HTMLElement)) return false;
@@ -249,9 +250,7 @@ export function useGlobalKeybinds() {
           const channelId = channelState.activeChannelId;
           if (!channelId) return;
           e.preventDefault();
-          const now = Math.floor(Date.now() / 1000);
-          void channelState.setChannelPrefs(channelId, { lastReadAt: now }).catch(() => {});
-          channelState.resetCounts(channelId);
+          markChannelRead(channelId);
           return;
         }
         case 'chat_mark_server_read': {

@@ -18,7 +18,7 @@ import {
   normalizeDmNsfwTags as normalizeNsfwTags,
   decodeDmMessageText,
 } from '../normalizers/dmNormalizers';
-import { getAuthHeader, getSyncKey, localReadFloorByConversation } from '../dm/dmHelpers';
+import { getAuthHeader, localReadFloorByConversation } from '../dm/dmHelpers';
 
 export type DMMessageSlice = {
   messagesByConversation: Record<string, DMMessage[]>;
@@ -114,9 +114,6 @@ export function createDMMessageSlice(set: DMSet, get: DMGet): DMMessageSlice {
           const res = await authApi.get(`/api/dms/${conversation.otherUserId}/messages`, { headers: getAuthHeader() });
           const { messages, conversationId: serverConvId } = res.data;
           const currentUserId = useAuthStore.getState().user?.id;
-          const syncKey = getSyncKey();
-          if (!syncKey && conversation.conversationKind !== 'official_system') { console.error('[DM Store] No sync key available'); return; }
-
           const decryptedMessages: DMMessage[] = [];
           const unavailableKeyVersions = new Set<number>();
           let unavailableMessages = 0;
@@ -127,7 +124,7 @@ export function createDMMessageSlice(set: DMSet, get: DMGet): DMMessageSlice {
               continue;
             }
             try {
-              const text = await decodeDmMessageText(msg, syncKey, serverConvId);
+              const text = await decodeDmMessageText(msg, serverConvId);
               const dmMessage: DMMessage = {
                 id: msg.id,
                 conversationId: serverConvId,
@@ -228,9 +225,6 @@ export function createDMMessageSlice(set: DMSet, get: DMGet): DMMessageSlice {
         });
         const { messages, conversationId: serverConvId } = res.data;
         const currentUserId = useAuthStore.getState().user?.id;
-        const syncKey = getSyncKey();
-        if (!syncKey && conversation.conversationKind !== 'official_system') { console.error('[DM Store] No sync key available'); return; }
-
         const olderMessages: DMMessage[] = [];
         const unavailableKeyVersions = new Set<number>();
         let unavailableMessages = 0;
@@ -241,7 +235,7 @@ export function createDMMessageSlice(set: DMSet, get: DMGet): DMMessageSlice {
             continue;
           }
           try {
-            const text = await decodeDmMessageText(msg, syncKey, serverConvId);
+            const text = await decodeDmMessageText(msg, serverConvId);
             const dmMessage: DMMessage = {
               id: msg.id, conversationId: serverConvId,
               senderId: msg.sender_id, recipientId: msg.recipient_id,
@@ -301,12 +295,10 @@ export function createDMMessageSlice(set: DMSet, get: DMGet): DMMessageSlice {
     },
 
     handleIncomingMessage: async (msg: DMSocketMessage) => {
-      const syncKey = getSyncKey();
       const messageType = normalizeDmMessageType(msg);
-      if (!syncKey && messageType !== 'system') { console.error('[DM Store] No sync key available'); return; }
 
       try {
-        const text = await decodeDmMessageText(msg, syncKey, msg.conversationId);
+        const text = await decodeDmMessageText(msg, msg.conversationId);
         const currentUserId = useAuthStore.getState().user?.id;
         const isOwnSocketMessage = !!currentUserId && msg.senderId === currentUserId;
         const isSystemMessage = messageType === 'system';
@@ -402,11 +394,9 @@ export function createDMMessageSlice(set: DMSet, get: DMGet): DMMessageSlice {
     },
 
     handleMessageUpdate: async (msg: DMSocketMessage) => {
-      const syncKey = getSyncKey();
-      if (!syncKey && normalizeDmMessageType(msg) !== 'system') { console.error('[DM Store] No sync key available'); return; }
       if (!msg?.id || !msg?.conversationId) return;
       try {
-        const text = await decodeDmMessageText(msg, syncKey, msg.conversationId);
+        const text = await decodeDmMessageText(msg, msg.conversationId);
         set((s) => {
           const next = { ...s.messagesByConversation };
           const list = next[msg.conversationId];

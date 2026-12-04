@@ -1,18 +1,16 @@
 import { describe, expect, it } from 'vitest';
 import {
-  decryptDM,
   decryptDMV2,
-  encryptDM,
   encryptDMV2,
   getDMPayloadVersion,
   verifyDMV2Payload,
 } from '../../messaging/crypto/dmCrypto';
 
 describe('dm crypto payload versions', () => {
-  it('keeps legacy v1 payloads readable', async () => {
-    const payload = await encryptDM('legacy hello', 'ignored-sync-key', 'conversation-1');
-    expect(getDMPayloadVersion(payload)).toBe(1);
-    await expect(decryptDM(payload, 'ignored-sync-key', 'conversation-1')).resolves.toBe('legacy hello');
+  it('does not recognize retired v1 payloads as current DM text', () => {
+    const payload = JSON.stringify({ content: 'AA==', iv: 'AAAAAAAAAAAAAAAA', nonce: 1, timestamp: 1 });
+    expect(getDMPayloadVersion(payload)).toBeNull();
+    expect(verifyDMV2Payload(payload)).toBe(false);
   });
 
   it('round-trips explicit v2 payloads with a conversation secret', async () => {

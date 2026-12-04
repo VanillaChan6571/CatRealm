@@ -62,15 +62,35 @@ let dbInstance: IDBPDatabase<DMDatabase> | null = null;
 let dbInstanceName: string | null = null;
 let openEpoch = 0;
 let openingName: string | null = null;
+const currentDbName = (userId: string) => `catrealm-dms-v2-${userId}`;
+const legacyDbName = (userId: string) => `catrealm-dms-${userId}`;
+const legacyCleanupAttempted = new Set<string>();
+
+function retireLegacyDMStorage(userId: string): void {
+  if (legacyCleanupAttempted.has(userId)) return;
+  legacyCleanupAttempted.add(userId);
+  try {
+    // An older tab may keep this request blocked until it closes. The new
+    // database is already isolated and never waits for or reads the old one.
+    const request = indexedDB.deleteDatabase(legacyDbName(userId));
+    request.onerror = () => { legacyCleanupAttempted.delete(userId); };
+  } catch {
+    // A later launch can retry if browser storage is temporarily unavailable.
+    legacyCleanupAttempted.delete(userId);
+  }
+}
 
 /**
  * Initialize IndexedDB for DMs
- * Creates database: catrealm-dms-{userId}
+ * Creates database: catrealm-dms-v2-{userId}
  */
 export async function initDMStorage(userId: string): Promise<void> {
-  const dbName = `catrealm-dms-${userId}`;
+  const dbName = currentDbName(userId);
 
-  if (dbInstance && dbInstanceName === dbName) return;
+  if (dbInstance && dbInstanceName === dbName) {
+    retireLegacyDMStorage(userId);
+    return;
+  }
   const epoch = ++openEpoch;
   openingName = dbName;
   const opened = await openDB<DMDatabase>(dbName, 2, {
@@ -104,6 +124,7 @@ export async function initDMStorage(userId: string): Promise<void> {
   dbInstance = opened;
   dbInstanceName = dbName;
   openingName = null;
+  retireLegacyDMStorage(userId);
 }
 
 /**
@@ -244,19 +265,19 @@ export async function markConversationAsRead(conversationId: string): Promise<vo
  */
 export async function clearAllDMStorage(userId: string): Promise<void> {
   try {
-    const dbName = `catrealm-dms-${userId}`;
+    const dbName = currentDbName(userId);
     if (openingName === dbName) { openEpoch++; openingName = null; }
     if (dbInstance && dbInstanceName === dbName) {
       dbInstance.close();
       dbInstance = null;
       dbInstanceName = null;
     }
-    await new Promise<void>((resolve, reject) => {
-      const request = indexedDB.deleteDatabase(dbName);
+    await Promise.all([dbName, legacyDbName(userId)].map(name => new Promise<void>((resolve, reject) => {
+      const request = indexedDB.deleteDatabase(name);
       request.onsuccess = () => resolve();
       request.onerror = () => reject(request.error);
       request.onblocked = () => reject(new Error('Another tab is using DM storage'));
-    });
+    })));
   } catch (err) {
     console.error('[DM Storage] Failed to clear all DM storage:', err);
   }

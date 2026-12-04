@@ -75,11 +75,12 @@ async function deriveWrapKey(sharedSecret: Uint8Array, conversationId: string, k
 
 export type DMKeyManifest = {
   conversationId: string;
+  attachmentEncryptionV1Enabled?: boolean;
   participantUserIds?: string[];
   activeKeyVersion: number | null;
   upgradedAt: number | null;
   messageCount: number;
-  devices: Array<{ id: string; userId: string; deviceName: string; platform: string; dmPublicKey: string | null; notificationPublicKey: string | null; pushCapable: boolean; dmTrustState: string; trustedAt?: number | null; trustedByDeviceId?: string | null; keyShareBlocked?: boolean; hasWrappedKeyVersions: number[] }>;
+  devices: Array<{ id: string; userId: string; deviceName: string; platform: string; dmPublicKey: string | null; notificationPublicKey: string | null; pushCapable: boolean; dmAttachmentE2eeV1?: boolean; dmTrustState: string; trustedAt?: number | null; trustedByDeviceId?: string | null; keyShareBlocked?: boolean; hasWrappedKeyVersions: number[] }>;
 };
 
 export type DMKeyRecoveryRequest = {
@@ -128,7 +129,7 @@ export function needsProofToShareDMKey(manifest: DMKeyManifest, deviceId: string
 }
 
 // Encryption state of a conversation from THIS device's point of view:
-// - 'pending': still on v1 — the conversation has no active key yet (e.g. the
+// - 'pending': no active V2 key yet (e.g. the
 //   other participant hasn't set up a key-bearing device, so v2 can't activate).
 // - 'synced': v2 is active and this device holds a wrapped key for it.
 // - 'locked': v2 is active but this device has no key for it (needs approval /
@@ -145,6 +146,11 @@ export function deriveDMEncryptionState(manifest: DMKeyManifest, deviceId: strin
 function isParticipantUnreadyError(err: unknown): boolean {
   const response = (err as { response?: { status?: number; data?: { code?: string } } })?.response;
   return response?.status === 409 && response?.data?.code === 'DM_V2_PARTICIPANT_UNREADY';
+}
+
+function isActivationConflictError(err: unknown): boolean {
+  const response = (err as { response?: { status?: number; data?: { code?: string } } })?.response;
+  return response?.status === 409 && response?.data?.code === 'DM_KEY_ALREADY_ACTIVE';
 }
 
 export async function getLocalConversationSecret(conversationId: string, keyVersion: number): Promise<string | null> {
@@ -229,9 +235,21 @@ export async function ensureNewConversationSecret(conversationId: string): Promi
     // Server rejected activation because a participant isn't key-ready yet —
     // Return pending; new sends must wait for secure key setup.
     if (isParticipantUnreadyError(err)) return null;
+    if (isActivationConflictError(err)) {
+      // Another device activated v2 first. A cached key may predate a Central
+      // rollback, so fetch this device's envelope for the active version.
+      // A conflicting vault record must fail closed instead of sending with it.
+      const active = await fetchDMKeyManifest(conversationId);
+      if (active.activeKeyVersion == null) throw err;
+      const winner = await fetchWrappedConversationSecretForCurrentDevice(conversationId, active.activeKeyVersion);
+      if (!winner) throw new Error('No v2 DM key available for this device');
+      useDMKeyHealthStore.getState().markConversationKeysUpdated(conversationId);
+      return { secret: winner, keyVersion: active.activeKeyVersion };
+    }
     throw err;
   }
   await saveLocalConversationSecret(conversationId, keyVersion, secret);
+  useDMKeyHealthStore.getState().markConversationKeysUpdated(conversationId);
   return { secret, keyVersion };
 }
 
@@ -240,6 +258,29 @@ export async function loadConversationSecretForCurrentDevice(conversationId: str
   if (existing) {
     return existing;
   }
+  return fetchWrappedConversationSecretForCurrentDevice(conversationId, keyVersion);
+}
+
+async function fetchWrappedConversationSecretForCurrentDevice(conversationId: string, keyVersion: number): Promise<string | null> {
+  const secret = await unwrapServerConversationSecretForCurrentDevice(conversationId, keyVersion);
+  if (!secret) return null;
+  await saveLocalConversationSecret(conversationId, keyVersion, secret);
+  logDMKeyDebug('Conversation key unwrapped and cached', { conversationId, keyVersion, deviceId: getLocalDeviceId() });
+  void syncTrustedDeviceKeysForConversation(conversationId, keyVersion, secret).catch((error) => {
+    logDMKeyError('Trusted-device key sync failed', error, { conversationId, keyVersion });
+  });
+  return secret;
+}
+
+// Used to verify an old local key against Central's active envelope. Never
+// consult or mutate the vault, and never upload a key from this read-only path.
+export async function fetchActiveConversationSecretForCurrentDevice(conversationId: string, keyVersion: number): Promise<string | null> {
+  const manifest = await fetchDMKeyManifest(conversationId);
+  if (manifest.activeKeyVersion !== keyVersion) return null;
+  return unwrapServerConversationSecretForCurrentDevice(conversationId, keyVersion);
+}
+
+async function unwrapServerConversationSecretForCurrentDevice(conversationId: string, keyVersion: number): Promise<string | null> {
   const deviceId = getLocalDeviceId();
   logDMKeyDebug('Requesting wrapped conversation key', { conversationId, keyVersion, deviceId });
   let res;
@@ -270,12 +311,14 @@ export async function loadConversationSecretForCurrentDevice(conversationId: str
     logDMKeyError('Failed to unwrap conversation key', error, { conversationId, keyVersion, deviceId });
     throw error;
   }
-  await saveLocalConversationSecret(conversationId, keyVersion, secret);
-  logDMKeyDebug('Conversation key unwrapped and cached', { conversationId, keyVersion, deviceId });
-  void syncTrustedDeviceKeysForConversation(conversationId, keyVersion, secret).catch((error) => {
-    logDMKeyError('Trusted-device key sync failed', error, { conversationId, keyVersion });
-  });
   return secret;
+}
+
+async function assertMatchesActiveServerEnvelope(conversationId: string, keyVersion: number, secret: string): Promise<void> {
+  const active = await unwrapServerConversationSecretForCurrentDevice(conversationId, keyVersion);
+  if (!active || active !== secret) {
+    throw new Error('This device has a different DM key than Central. Recover the active key before sending or sharing it.');
+  }
 }
 
 async function backfillMissingTrustedDeviceKeys(manifest: DMKeyManifest, secret: string) {
@@ -293,6 +336,10 @@ async function backfillMissingTrustedDeviceKeys(manifest: DMKeyManifest, secret:
     });
     return;
   }
+  // A restored Central database can reuse a key version with a different
+  // secret. Never distribute a cached key until this device's active envelope
+  // confirms it is the one Central currently serves.
+  await assertMatchesActiveServerEnvelope(manifest.conversationId, manifest.activeKeyVersion, secret);
   const sourceDevice = manifest.devices.find((device) => device.id === getLocalDeviceId());
   const recentlySelfApproved = missing.find((device) =>
     device.userId === sourceDevice?.userId
@@ -357,6 +404,7 @@ export async function shareDMKeyForRecovery(request: DMKeyRecoveryRequest) {
   if (!target || !source) throw new Error('This device cannot share the requested DM key.');
   const secret = await loadConversationSecretForCurrentDevice(request.conversationId, request.keyVersion);
   if (!secret) throw new Error('This device does not have the DM key.');
+  await assertMatchesActiveServerEnvelope(request.conversationId, request.keyVersion, secret);
   const wrappedConversationSecret = await wrapSecretForDevice(secret, target.dmPublicKey!, request.conversationId, request.keyVersion);
   await createAuthenticatedApi().post(`/api/dms/conversations/${request.conversationId}/keys`, {
     sourceDeviceId: source.id,
@@ -405,9 +453,15 @@ export async function reconcileConversationKeys(onMissingKey?: (conversationId: 
 export async function getConversationSecretForSend(conversationId: string): Promise<{ secret: string; keyVersion: number } | null> {
   const manifest = await fetchDMKeyManifest(conversationId);
   if (manifest.activeKeyVersion != null) {
-    const secret = await loadConversationSecretForCurrentDevice(conversationId, manifest.activeKeyVersion);
+    const secret = await unwrapServerConversationSecretForCurrentDevice(conversationId, manifest.activeKeyVersion);
     if (!secret) throw new Error('No v2 DM key available for this device');
+    const cached = await getLocalConversationSecret(conversationId, manifest.activeKeyVersion);
+    if (cached && cached !== secret) {
+      throw new Error('This device has a different DM key than Central. Recover the active key before sending.');
+    }
+    if (!cached) await saveLocalConversationSecret(conversationId, manifest.activeKeyVersion, secret);
     await backfillMissingTrustedDeviceKeys(manifest, secret).catch(() => {});
+    useDMKeyHealthStore.getState().markConversationKeysUpdated(conversationId);
     return { secret, keyVersion: manifest.activeKeyVersion };
   }
   return ensureNewConversationSecret(conversationId);

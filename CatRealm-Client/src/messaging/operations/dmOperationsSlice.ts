@@ -6,6 +6,7 @@ import type { DMConversation, DMMessage, DMReaction } from '../../types';
 import { saveMessage, saveConversation } from '../persistence/dmStorage';
 import { getConversationSecretForSend, fetchDMKeyManifest } from '../crypto/dmKeyStore';
 import { encryptDMV2 } from '../crypto/dmCrypto';
+import { encryptDmAttachment } from '../crypto/dmAttachmentCrypto';
 import { encryptNotificationPreviewForDevice } from '../crypto/notificationPreviewCrypto';
 import { dmContextPreviewText } from '../../lib/dmContext';
 import {
@@ -13,9 +14,10 @@ import {
   normalizeDmServerAttachments as normalizeServerAttachments,
   normalizeDmNsfwTags as normalizeNsfwTags,
 } from '../normalizers/dmNormalizers';
-import { getAuthHeader, getSyncKey } from '../dm/dmHelpers';
+import { getAuthHeader } from '../dm/dmHelpers';
 import { showUploadQuotaModal, uploadBytesHeader } from '../../lib/uploadQuota';
 import { buildSafetyMessageMetadata } from '../../lib/safetyMetadata';
+import { decodeToken } from '../../utils/token';
 
 function formatNotificationSenderName(user: { username?: string | null; displayName?: string | null }) {
   const username = (user.username ?? '').trim();
@@ -47,17 +49,37 @@ export function createDMOperationsSlice(set: DMSet, get: DMGet): DMOperationsSli
       if (!conversation) { console.error('[DM Store] Conversation not found'); return; }
 
       const user = useAuthStore.getState().user;
-      const syncKey = getSyncKey();
-      if (!user || !syncKey) { console.error('[DM Store] User or sync key not available'); return; }
+      if (!user) { console.error('[DM Store] User not available'); return; }
+      const initialAuth = useAuthStore.getState();
+      const initialSessionId = initialAuth.token ? decodeToken(initialAuth.token)?.sid : null;
+      const isCurrentAccount = () => {
+        const current = useAuthStore.getState();
+        const currentSessionId = current.token ? decodeToken(current.token)?.sid : null;
+        return current.user?.id === user.id
+          && (initialSessionId ? currentSessionId === initialSessionId : current.token === initialAuth.token)
+          && current.syncKey === initialAuth.syncKey && current.serverUrl === initialAuth.serverUrl;
+      };
+      const requireCurrentAccount = () => {
+        if (!isCurrentAccount()) throw new Error('Account changed while preparing this DM. Please retry from the current account.');
+      };
 
-      set({ loading: true, error: null });
+      set({ loading: true, error: null, localCacheWarning: null });
 
       try {
         const provisioned = await getConversationSecretForSend(conversation.id);
+        requireCurrentAccount();
         if (!provisioned) throw new Error('Secure messaging is not ready. Both participants need an approved device before sending.');
         const encryptedPayload = await encryptDMV2(hasText ? text : '', provisioned.secret, conversation.id, provisioned.keyVersion);
 
         const manifest = await fetchDMKeyManifest(conversation.id);
+        requireCurrentAccount();
+        if (hasAttachment && manifest.attachmentEncryptionV1Enabled !== true) {
+          throw new Error('Encrypted DM attachments are not enabled yet. Your file was not uploaded.');
+        }
+        const encryptAttachments = hasAttachment;
+        if (encryptAttachments && manifest.devices.some((device) => device.dmTrustState === 'trusted' && device.dmPublicKey && !device.dmAttachmentE2eeV1)) {
+          throw new Error('A trusted device in this DM needs an update before encrypted files can be sent.');
+        }
         const previewTargets = manifest.devices.filter((device) =>
           device.userId === otherUserId && device.dmTrustState === 'trusted' && device.pushCapable && device.notificationPublicKey
         );
@@ -75,7 +97,13 @@ export function createDMOperationsSlice(set: DMSet, get: DMGet): DMOperationsSli
             createdAt: Math.floor(Date.now() / 1000),
           })
         ))).filter((entry): entry is NonNullable<typeof entry> => Boolean(entry));
+        requireCurrentAccount();
 
+        const filesToUpload: Array<Awaited<ReturnType<typeof encryptDmAttachment>>> = [];
+        for (const file of filesArray) {
+          filesToUpload.push(await encryptDmAttachment(file, provisioned.secret, conversation.id, provisioned.keyVersion));
+          requireCurrentAccount();
+        }
         const res = hasAttachment
           ? await authApi.post(
               `/api/dms/${otherUserId}/send`,
@@ -84,13 +112,17 @@ export function createDMOperationsSlice(set: DMSet, get: DMGet): DMOperationsSli
                 formData.append('encryptedPayload', encryptedPayload);
                 formData.append('safetyMetadata', JSON.stringify(safetyMetadata));
                 formData.append('notificationPreviewEnvelopes', JSON.stringify(notificationPreviewEnvelopes));
-                for (const f of filesArray) formData.append('attachment', f);
+                if (encryptAttachments) {
+                  formData.append('attachmentEncryptionVersion', '1');
+                  formData.append('attachmentIds', JSON.stringify(filesToUpload.map((entry) => entry.attachmentId)));
+                }
+                for (const entry of filesToUpload) formData.append('attachment', entry.file);
                 if (Array.isArray(nsfwTags) && nsfwTags.length > 0) formData.append('nsfwTags', JSON.stringify(nsfwTags));
                 if (voiceExpiresAt != null) formData.append('voiceExpiresAt', String(voiceExpiresAt));
                 if (scheduledAt != null) formData.append('scheduledAt', String(scheduledAt));
                 return formData;
               })(),
-              { headers: { ...getAuthHeader(), ...uploadBytesHeader(filesArray) } }
+              { headers: { ...getAuthHeader(), ...uploadBytesHeader(filesToUpload.map((entry) => entry.file)) } }
             )
           : await authApi.post(
               `/api/dms/${otherUserId}/send`,
@@ -99,6 +131,7 @@ export function createDMOperationsSlice(set: DMSet, get: DMGet): DMOperationsSli
             );
 
         const serverMessage = res.data;
+        if (!isCurrentAccount()) return;
 
         if (serverMessage.scheduled_at) {
           const scheduledMsg: DMMessage = {
@@ -142,20 +175,6 @@ export function createDMOperationsSlice(set: DMSet, get: DMGet): DMOperationsSli
           voiceExpiresAt: serverMessage.voice_expires_at ?? null,
         };
 
-        await saveMessage(dmMessage);
-
-        set((s) => {
-          const existing = s.messagesByConversation[conversation.id] || [];
-          if (existing.some((m: DMMessage) => m.id === dmMessage.id)) return { loading: false };
-          return {
-            loading: false,
-            messagesByConversation: {
-              ...s.messagesByConversation,
-              [conversation.id]: [...existing, dmMessage],
-            },
-          };
-        });
-
         const latestConversation = get().conversations.find((c: DMConversation) => c.id === conversation.id) || conversation;
         const updatedConversation = { ...latestConversation, lastMessageAt: dmMessage.createdAt,
           ...(serverMessage.requestState ? {
@@ -164,12 +183,29 @@ export function createDMOperationsSlice(set: DMSet, get: DMGet): DMOperationsSli
             canSend: serverMessage.canSend,
           } : {}),
         };
-        await saveConversation(updatedConversation);
         set((s) => ({
+          loading: false,
+          messagesByConversation: {
+            ...s.messagesByConversation,
+            [conversation.id]: (s.messagesByConversation[conversation.id] || []).some((message: DMMessage) => message.id === dmMessage.id)
+              ? s.messagesByConversation[conversation.id]
+              : [...(s.messagesByConversation[conversation.id] || []), dmMessage],
+          },
           conversations: s.conversations.map((c: DMConversation) =>
             c.id === conversation.id ? updatedConversation : c
           ),
         }));
+        // Central has accepted the message. A local cache failure must not make
+        // the composer offer to resend an already-delivered message.
+        const cacheResults = await Promise.allSettled([saveMessage(dmMessage), saveConversation(updatedConversation)]);
+        const cacheErrors = cacheResults.filter((result): result is PromiseRejectedResult => result.status === 'rejected');
+        if (cacheErrors.length) {
+          for (const result of cacheErrors) console.error('[DM Store] Message sent but local cache save failed:', result.reason);
+          set({ localCacheWarning: {
+            conversationId: conversation.id,
+            message: 'Message sent, but this device could not cache it. You can reload it from Central.',
+          } });
+        }
       } catch (err: unknown) {
         set({ loading: false });
         if (axios.isAxiosError(err)) {
@@ -223,9 +259,6 @@ export function createDMOperationsSlice(set: DMSet, get: DMGet): DMOperationsSli
         if (found) { targetMessage = found; break; }
       }
       if (!targetMessage) return;
-
-      const syncKey = getSyncKey();
-      if (!syncKey) { console.error('[DM Store] No sync key available'); return; }
 
       try {
         const provisioned = await getConversationSecretForSend(targetMessage.conversationId);

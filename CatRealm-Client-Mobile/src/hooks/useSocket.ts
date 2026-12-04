@@ -38,8 +38,13 @@ import { useDMKeyReverificationStore } from '@/stores/dmKeyReverificationStore';
 import { captureAccountSession } from '@/lib/accountSession';
 import { isRealmChannelMuted, markRealmChannelRead, recountRealmUnread, syncActiveRealmReadState, syncRealmUnreadCounts } from '@/lib/realmReadState';
 import { refreshExpressions } from '@/lib/expressionCache';
+import { attachCentralRealmSocketRecovery } from '@/lib/centralRealmSocketRecovery';
 
 const SUSPENSION_RESYNC_THRESHOLD_MS = 5000;
+function isForumChannel(channelId: string): boolean {
+  const servers = useServerStore.getState();
+  return (servers.channels[servers.activeServerId ?? ''] ?? []).some((channel) => channel.id === channelId && channel.type === 'forum');
+}
 const WORK_ITEM_KINDS: WorkKind[] = ['tracker', 'board'];
 // Every Tracker/Board event, so cleanup removes exactly what was registered.
 const WORK_ITEM_EVENTS = [
@@ -257,7 +262,7 @@ export function useSocket() {
         suspendedAt = Date.now();
         // Leaving the app counts as having read the open channel up to now.
         const openChannelId = useChannelStore.getState().activeChannelId;
-        if (openChannelId) markRealmChannelRead({ serverUrl: socketUrl, token: socketToken }, openChannelId);
+        if (openChannelId && !isForumChannel(openChannelId)) markRealmChannelRead({ serverUrl: socketUrl, token: socketToken }, openChannelId);
       }
     };
 
@@ -283,7 +288,7 @@ export function useSocket() {
       const settings = useSettingsStore.getState();
       const channelMuted = isRealmChannelMuted(socketUrl, channelId);
 
-      if (activeChannelId === channelId) {
+      if (activeChannelId === channelId && !isForumChannel(channelId)) {
         useChannelStore.getState().resetCounts(channelId);
         if (currentUser.accountType === 'central' && socketUrl) {
           void createAuthenticatedApi().post('/api/notifications/read-stream', {
@@ -441,11 +446,15 @@ export function useSocket() {
       if (serverId) useServerStore.getState().setCategories(serverId, categories);
     });
 
+    const isCentralRealmSocket = accountType === 'central' && !!activeServerId && socketUrl === activeServer?.url;
+    const stopCentralRealmRecovery = isCentralRealmSocket && activeServerId
+      ? attachCentralRealmSocketRecovery(socket,
+        () => useServerStore.getState().refreshCentralRealmToken(activeServerId))
+      : null;
     socket.on('connect_error', (err: Error) => {
+      if (isCentralRealmSocket) return;
       const fatal = ['Invalid token', 'No token', 'Removed from server', 'Banned from server'];
-      if (fatal.some((f) => err.message.includes(f))) {
-        useAuthStore.getState().signOut();
-      }
+      if (fatal.some((reason) => err.message.includes(reason))) useAuthStore.getState().signOut();
     });
 
     // ── Voice events ──────────────────────────────────────────────────────────
@@ -566,6 +575,7 @@ export function useSocket() {
 
     return () => {
       debugLog('useSocket', 'disconnect:server-socket', { socketUrl });
+      stopCentralRealmRecovery?.();
       recountRealmUnread(socketUrl);
       appStateSub.remove();
       socket.off('connect', onServerConnect);
@@ -606,7 +616,7 @@ export function useSocket() {
       for (const event of WORK_ITEM_EVENTS) socket.off(event);
       disconnectSocket(socketUrl);
     };
-  }, [socketUrl, socketToken, activeServerId]);
+  }, [socketUrl, socketToken, activeServerId, accountType, activeServer?.url]);
 
   useEffect(() => {
     if (!dmSocketUrl || !dmSocketToken) return;
@@ -899,7 +909,8 @@ export function useSocket() {
       // already marked read; clear those at once so the badge does not stick.
       if (notification?.type === 'server_mention' && notification.subsourceId
         && AppState.currentState === 'active'
-        && useChannelStore.getState().activeChannelId === notification.subsourceId) {
+        && useChannelStore.getState().activeChannelId === notification.subsourceId
+        && !isForumChannel(notification.subsourceId)) {
         void createAuthenticatedApi().post('/api/notifications/read-stream', {
           streamKind: 'server',
           streamId: notification.sourceId,

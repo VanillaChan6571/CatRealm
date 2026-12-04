@@ -269,6 +269,7 @@ export function DMView() {
 
   const blockedUsers = useBlockedUsersStore((s) => s.blockedUsers);
   const dmError = useDMStore((s) => s.error);
+  const localCacheWarning = useDMStore((s) => s.localCacheWarning);
   const youBlockedThem = activeConversation ? blockedUsers.has(activeConversation.otherUserId) : false;
   const theyBlockedYou = activeConversation?.isBlockedByThem ?? false;
   const requestNeedsResponse = activeConversation?.requestState === 'pending' || activeConversation?.requestState === 'declined';
@@ -2186,6 +2187,12 @@ const handlePrivacyModeSelection = useCallback((privacyMode: boolean) => {
         isOfficialSystem={isOfficialSystemDM}
       />
 
+      {localCacheWarning?.conversationId === activeConversationId && (
+        <div role="status" className="mx-4 mt-2 px-3 py-2 rounded border border-amber-500/40 bg-amber-500/10 text-amber-200 text-sm">
+          {localCacheWarning.message}
+        </div>
+      )}
+
       {/* Incoming Call Banner (if there's an incoming call for this conversation) */}
       {incomingCallForThisConversation && (
         <DMIncomingCallBanner
@@ -2302,6 +2309,7 @@ const handlePrivacyModeSelection = useCallback((privacyMode: boolean) => {
         open={showE2EInfo}
         onClose={() => setShowE2EInfo(false)}
         retentionDays={retentionDays}
+        encryptionState={dmEncryptionState}
       />
 
       <DMRetentionSettingsModal

@@ -38,7 +38,8 @@
     "open-testing": {
       "extends": "production",
       "android": {
-        "track": "beta"
+        "track": "beta",
+        "releaseStatus": "completed"
       }
     }
   }

@@ -2,7 +2,7 @@ import type { DMSet, DMGet } from '../dm/dmHelpers';
 import { authApi } from '../../lib/authApi';
 import type { DMMessage } from '../../types';
 import { decodeDmMessageText, normalizeDmMessageType, normalizeDmServerAttachments, normalizeDmNsfwTags } from '../normalizers/dmNormalizers';
-import { getAuthHeader, getSyncKey } from '../dm/dmHelpers';
+import { getAuthHeader } from '../dm/dmHelpers';
 
 export interface DMPinnedEntry {
   messageId: string;
@@ -26,14 +26,13 @@ export function createDMPinSlice(set: DMSet, get: DMGet): DMPinSlice {
     fetchDmPins: async (conversationId: string) => {
       try {
         const res = await authApi.get(`/api/dms/conversations/${conversationId}/pins`, { headers: getAuthHeader() });
-        const syncKey = getSyncKey();
         const entries: DMPinnedEntry[] = [];
         for (const pin of res.data?.pins ?? []) {
           const raw = pin.message;
           if (!raw) continue;
           let text = '';
           try {
-            text = await decodeDmMessageText(raw, syncKey, conversationId);
+            text = await decodeDmMessageText(raw, conversationId);
           } catch {
             text = '(unable to decrypt)';
           }

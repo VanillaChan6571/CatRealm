@@ -56,6 +56,11 @@ type ServerSyncStatus = 'idle' | 'loading' | 'ready' | 'empty' | 'missing-key' |
 const ACTIVE_SERVER_STORAGE_PREFIX = 'catrealm.mobile.active-server-id.v1:';
 const LAYOUT_STORAGE_PREFIX = 'catrealm.mobile.server-layout.v1:';
 const FOLDERS_STORAGE_PREFIX = 'catrealm.mobile.server-folders.v1:';
+const SERVERS_STORAGE_PREFIX = 'catrealm.mobile.servers.v1:';
+const pendingRealmTokenRefresh = new Map<string, {
+  isCurrent: () => boolean;
+  promise: Promise<string | null>;
+}>();
 
 function activeServerStorageKey(userId: string): string {
   return `${ACTIVE_SERVER_STORAGE_PREFIX}${userId}`;
@@ -67,6 +72,21 @@ function layoutStorageKey(userId: string): string {
 
 function foldersStorageKey(userId: string): string {
   return `${FOLDERS_STORAGE_PREFIX}${userId}`;
+}
+
+function serversStorageKey(userId: string): string {
+  return `${SERVERS_STORAGE_PREFIX}${userId}`;
+}
+
+export async function clearCachedServers(userId: string): Promise<void> {
+  await AsyncStorage.removeItem(serversStorageKey(userId));
+}
+
+async function cacheServers(userId: string, servers: MobileServer[]): Promise<void> {
+  // Realm tokens are refreshed from Central; the display cache contains no credentials.
+  await AsyncStorage.setItem(serversStorageKey(userId), JSON.stringify(servers.map((server) => ({
+    ...server, token: '', unread: 0, mention: 0,
+  }))));
 }
 
 function deriveLayoutFromServers(servers: { id: string }[]): ServerLayoutItem[] {
@@ -222,6 +242,7 @@ export interface ServerState {
   setOnlineUsers: (serverId: string, users: OnlineUser[]) => void;
   hydrate: (userId: string) => Promise<void>;
   fetchServersForCentral: () => Promise<void>;
+  refreshCentralRealmToken: (serverId: string) => Promise<string | null>;
   /**
    * Join a realm with the Central account and add it to the synced list
    * (desktop parity). Resolves to the server id; throws a user-facing Error.
@@ -303,10 +324,11 @@ export const useServerStore = create<ServerState>((set, get) => ({
 
   hydrate: async (userId) => {
     try {
-      const [[, raw], [, layoutRaw], [, foldersRaw]] = await AsyncStorage.multiGet([
+      const [[, raw], [, layoutRaw], [, foldersRaw], [, serversRaw]] = await AsyncStorage.multiGet([
         activeServerStorageKey(userId),
         layoutStorageKey(userId),
         foldersStorageKey(userId),
+        serversStorageKey(userId),
       ]);
       debugLog('serverStore', 'hydrate:activeServer', { userId, value: raw || null });
       let serverLayout: ServerLayoutItem[] = [];
@@ -318,7 +340,14 @@ export const useServerStore = create<ServerState>((set, get) => ({
         serverLayout = [];
         serverFolders = [];
       }
-      set({ activeServerId: raw || null, serverLayout, serverFolders });
+      let servers: MobileServer[] = [];
+      try {
+        const parsed = serversRaw ? JSON.parse(serversRaw) : [];
+        if (Array.isArray(parsed)) servers = parsed.filter((entry) => typeof entry.id === 'string' && typeof entry.url === 'string');
+      } catch { /* Ignore a corrupt display cache. */ }
+      if (useAuthStore.getState().user?.id !== userId) return;
+      set({ activeServerId: raw || null, serverLayout, serverFolders, servers,
+        serverSyncStatus: servers.length ? 'ready' : 'idle' });
     } catch {
       debugLog('serverStore', 'hydrate:activeServer:error', { userId });
       set({ activeServerId: null });
@@ -355,9 +384,14 @@ export const useServerStore = create<ServerState>((set, get) => ({
       if (syncedServers.length === 0) {
         set({
           servers: [],
+          serverLayout: [],
+          serverFolders: [],
+          rawSyncedServers: [],
           serverSyncStatus: 'empty',
           serverSyncMessage: 'The synced server list is empty.',
         });
+        void get().setActiveServer(null);
+        void cacheServers(authState.user.id, []);
         return;
       }
 
@@ -389,6 +423,7 @@ export const useServerStore = create<ServerState>((set, get) => ({
         serverSyncStatus: 'ready',
         serverSyncMessage: `Loaded ${servers.length} synced realm${servers.length === 1 ? '' : 's'}.`,
       });
+      void cacheServers(authState.user.id, servers).catch(() => {});
       void persistLayoutLocally(serverLayout, serverFolders);
       if (activeServerStillExists && activeServerId !== storedActiveServerId) {
         void get().setActiveServer(activeServerId);
@@ -411,6 +446,34 @@ export const useServerStore = create<ServerState>((set, get) => ({
             : 'Could not fetch synced servers from Central.',
       });
     }
+  },
+
+  refreshCentralRealmToken: async (serverId) => {
+    const auth = captureAccountSession();
+    const server = get().servers.find((entry) => entry.id === serverId);
+    if (!server || auth.user?.accountType !== 'central' || !auth.token) return null;
+    const pendingKey = `${auth.user.id}:${serverId}`;
+    const inFlight = pendingRealmTokenRefresh.get(pendingKey);
+    if (inFlight?.isCurrent()) return inFlight.promise;
+    const task = (async () => {
+      const assertion = await getRealmAssertion(server.url);
+      if (!auth.isCurrent()) return null;
+      const response = await axios.post<{ token: string }>(`${server.url}/api/auth/central`,
+        { token: assertion }, { headers: { 'X-CatRealm-Client': 'mobile' }, timeout: 15000 });
+      if (!auth.isCurrent() || !get().servers.some((entry) => entry.id === serverId)) return null;
+      const token = response.data?.token;
+      if (typeof token !== 'string' || !token) return null;
+      set((state) => ({
+        servers: state.servers.map((entry) => entry.id === serverId ? { ...entry, token } : entry),
+        rawSyncedServers: state.rawSyncedServers.map((entry) =>
+          entry.url.replace(/\/+$/, '') === server.url ? { ...entry, token } : entry),
+      }));
+      return token;
+    })().catch(() => null).finally(() => {
+      if (pendingRealmTokenRefresh.get(pendingKey)?.promise === task) pendingRealmTokenRefresh.delete(pendingKey);
+    });
+    pendingRealmTokenRefresh.set(pendingKey, { isCurrent: auth.isCurrent, promise: task });
+    return task;
   },
 
   addServer: async (url, options = {}) => {
@@ -481,6 +544,7 @@ export const useServerStore = create<ServerState>((set, get) => ({
       serverSyncStatus: 'ready',
       serverSyncMessage: null,
     }));
+    void cacheServers(auth.user.id, get().servers).catch(() => {});
     // Persist locally and write the encrypted list back to Central (guarded merge).
     commitLayoutChange(get);
     void syncCentralProfileToServer(serverUrl, serverToken);

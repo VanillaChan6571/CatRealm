@@ -9,121 +9,6 @@ export type DMV2Payload = {
   createdAt: number;
 };
 
-/**
- * Derive a conversation-specific key from the conversation ID
- * Uses the conversation ID as the shared secret between both users
- * Note: This means the server could theoretically decrypt (not true E2EE)
- * A proper E2EE solution would require key exchange or public-key crypto
- */
-export async function deriveConversationKey(
-  _syncKey: string,
-  conversationId: string
-): Promise<CryptoKey> {
-  // Use conversation ID as the key material (shared between both users)
-  const conversationIdBytes = new TextEncoder().encode(conversationId);
-
-  // Hash it to get 256 bits
-  const keyHash = await crypto.subtle.digest('SHA-256', conversationIdBytes);
-
-  // Import as AES-GCM key
-  const conversationKey = await crypto.subtle.importKey(
-    'raw',
-    keyHash,
-    { name: 'AES-GCM', length: 256 },
-    false,
-    ['encrypt', 'decrypt']
-  );
-
-  return conversationKey;
-}
-
-/**
- * Encrypt a DM message
- * Returns encrypted payload with IV and nonce
- */
-export async function encryptDM(
-  plaintext: string,
-  syncKey: string,
-  conversationId: string
-): Promise<string> {
-  const conversationKey = await deriveConversationKey(syncKey, conversationId);
-
-  // Generate random IV (12 bytes for GCM)
-  const iv = crypto.getRandomValues(new Uint8Array(12));
-
-  // Encrypt plaintext
-  const plaintextBytes = new TextEncoder().encode(plaintext);
-  const ciphertext = await crypto.subtle.encrypt(
-    { name: 'AES-GCM', iv: iv as BufferSource },
-    conversationKey,
-    plaintextBytes
-  );
-
-  // Create encrypted payload
-  const payload = {
-    content: arrayToBase64(new Uint8Array(ciphertext)),
-    iv: arrayToBase64(iv),
-    nonce: Date.now(),
-    timestamp: Math.floor(Date.now() / 1000)
-  };
-
-  return JSON.stringify(payload);
-}
-
-/**
- * Decrypt a DM message
- * Verifies nonce and timestamp, returns plaintext
- */
-export async function decryptDM(
-  encryptedPayload: string,
-  syncKey: string,
-  conversationId: string
-): Promise<string> {
-  const payload = JSON.parse(encryptedPayload);
-
-  // Verify payload structure
-  if (!verifyDMPayload(encryptedPayload)) {
-    throw new Error('Invalid encrypted payload');
-  }
-
-  const conversationKey = await deriveConversationKey(syncKey, conversationId);
-
-  // Decode base64 components
-  const ciphertext = base64ToArray(payload.content);
-  const iv = base64ToArray(payload.iv);
-
-  // Decrypt
-  try {
-    const plaintextBytes = await crypto.subtle.decrypt(
-      { name: 'AES-GCM', iv: iv as BufferSource },
-      conversationKey,
-      ciphertext as BufferSource
-    );
-
-    return new TextDecoder().decode(plaintextBytes);
-  } catch (error) {
-    console.error('[DM Crypto] Decryption failed:', error);
-    throw new Error('Failed to decrypt message');
-  }
-}
-
-/**
- * Verify encrypted payload has required fields
- */
-export function verifyDMPayload(encryptedPayload: string): boolean {
-  try {
-    const payload = JSON.parse(encryptedPayload);
-    return !!(
-      payload.content &&
-      payload.iv &&
-      typeof payload.nonce === 'number' &&
-      typeof payload.timestamp === 'number'
-    );
-  } catch {
-    return false;
-  }
-}
-
 async function deriveV2ConversationKey(conversationSecretBase64: string, conversationId: string): Promise<CryptoKey> {
   const secret = base64ToArray(conversationSecretBase64);
   const keyMaterial = await crypto.subtle.importKey('raw', secret as BufferSource, 'HKDF', false, ['deriveKey']);
@@ -155,10 +40,8 @@ export function verifyDMV2Payload(encryptedPayload: string): boolean {
   }
 }
 
-export function getDMPayloadVersion(encryptedPayload: string): 1 | 2 | null {
-  if (verifyDMV2Payload(encryptedPayload)) return 2;
-  if (verifyDMPayload(encryptedPayload)) return 1;
-  return null;
+export function getDMPayloadVersion(encryptedPayload: string): 2 | null {
+  return verifyDMV2Payload(encryptedPayload) ? 2 : null;
 }
 
 export async function encryptDMV2(

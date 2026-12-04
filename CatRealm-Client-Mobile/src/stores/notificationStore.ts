@@ -8,8 +8,10 @@ import { getLocalDeviceId } from '@/lib/deviceIdentity';
 import { decryptNotificationPreviewEnvelope } from '@/lib/notificationPreviewCrypto';
 import { captureAccountSession } from '@/lib/accountSession';
 
-const storageKey = (userId: string) => `catrealm:notifications:v2:${userId}`;
-const previewCacheKey = (userId: string) => `catrealm:notification-dm-previews:v1:${userId}`;
+const storageKey = (userId: string) => `catrealm:notifications:v3:${userId}`;
+const previewCacheKey = (userId: string) => `catrealm:notification-dm-previews:v2:${userId}`;
+const legacyStorageKey = (userId: string) => `catrealm:notifications:v2:${userId}`;
+const legacyPreviewCacheKey = (userId: string) => `catrealm:notification-dm-previews:v1:${userId}`;
 const RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
 
 // 7-day retention, enforced wherever items enter the store. The UI relies on
@@ -215,6 +217,16 @@ export const useNotificationStore = create<NotificationState>((set, get) => ({
     const session = captureAccountSession();
     const userId = session.user?.id;
     if (!userId) return;
+    // Old notification caches may contain plaintext previews of deleted V1 DMs.
+    try {
+      await Promise.all([
+        AsyncStorage.removeItem(legacyStorageKey(userId)),
+        AsyncStorage.removeItem(legacyPreviewCacheKey(userId)),
+      ]);
+    } catch {
+      // Cache cleanup is best effort; the new version never reads these keys.
+    }
+    if (!session.isCurrent()) return;
     const cachedPreviews = await loadPreviewCache(userId);
     if (!session.isCurrent()) return;
     previewCache = cachedPreviews;

@@ -4,7 +4,7 @@
  * surface in CatRealm-Client/src/components/chat.
  */
 
-import { useEffect, useRef, useCallback, useMemo, useState } from 'react';
+import { memo, useEffect, useRef, useCallback, useMemo, useState } from 'react';
 import { View, FlatList, StyleSheet, ActivityIndicator, Keyboard, KeyboardAvoidingView, Platform, TouchableOpacity, Pressable as RNPressable, TextInput, Alert, Share, Image } from 'react-native';
 import Animated, { runOnJS, useAnimatedStyle, useSharedValue, withTiming } from 'react-native-reanimated';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
@@ -140,17 +140,16 @@ function formatMemberSubtitle(member: MemberEntry, listeningLabel: string): stri
   return '';
 }
 
-function TabletMemberRow({
+const TabletMemberRow = memo(function TabletMemberRow({
   member,
   theme,
   channelServerUrl,
-  onPress,
 }: {
   member: MemberEntry;
   theme: ReturnType<typeof useTheme>;
   channelServerUrl: string | null;
-  onPress: () => void;
 }) {
+  const router = useRouter();
   const withSnake = member as MemberEntry & {
     activity_type?: string | null;
     activity_text?: string | null;
@@ -186,7 +185,7 @@ function TabletMemberRow({
   const memberStatus = member.status ?? null;
 
   return (
-    <Pressable key={member.id} haptic onPress={onPress} style={[styles.tabletMemberRow, offline && styles.tabletMemberRowOffline]}>
+    <Pressable haptic onPress={() => router.push({ pathname: '/profile/[userId]', params: { userId: member.id, context: 'server' } })} style={[styles.tabletMemberRow, offline && styles.tabletMemberRowOffline]}>
       <Avatar
         username={member.displayName ?? member.username}
         uri={member.avatar ?? null}
@@ -250,7 +249,7 @@ function TabletMemberRow({
       </View>
     </Pressable>
   );
-}
+});
 
 function groupMembersByRole(members: MemberEntry[]): RoleGroup[] {
   const online = members.filter((user) => !user.offline);
@@ -400,6 +399,7 @@ function ChannelScreen() {
   const [threads, setThreads] = useState<Array<{ id: string; name: string; created_at: number }>>([]);
   const [threadsLoading, setThreadsLoading] = useState(false);
   const [isScrollingOld, setIsScrollingOld] = useState(false);
+  const [historyHeadId, setHistoryHeadId] = useState<string | null>(null);
   const [createThreadOpen, setCreateThreadOpen] = useState(false);
   const [createThreadName, setCreateThreadName] = useState('');
   const [createThreadLoading, setCreateThreadLoading] = useState(false);
@@ -410,6 +410,14 @@ function ChannelScreen() {
   const flatListRef = useRef<FlatList<Message>>(null);
   const lastSnapshotLogAtRef = useRef(0);
   const lastScrollOldRef = useRef(false);
+  const warpingToCurrentRef = useRef(false);
+  const newestMessageIdRef = useRef<string | null>(null);
+  const frozenMessagesRef = useRef<Message[] | null>(null);
+  newestMessageIdRef.current = messages[messages.length - 1]?.id ?? null;
+  useEffect(() => {
+    warpingToCurrentRef.current = false;
+    setHistoryHeadId(null);
+  }, [channelId]);
   const translateY = useSharedValue(0);
   const kbStyle = useAnimatedStyle(() => ({
     // iOS phones only. Android lifts just the composer (edge-to-edge keeps the
@@ -499,21 +507,9 @@ function ChannelScreen() {
     if (serverId && channelId) setLastChannelForServer(serverId, channelId);
     setActiveChannelId(channelId);
     setActiveChannelInStore(channelId);
-    resetChannelCounts(channelId);
-    if (selfUser?.accountType === 'central' && channelServerUrl) {
-      void createAuthenticatedApi().post('/api/notifications/read-stream', {
-        streamKind: 'server',
-        streamId: channelServerUrl,
-        subsourceId: channelId,
-      }).catch(() => {});
-    }
     getSocket()?.emit('channel:join', channelId);
-    // Read position lives on the realm so highlights survive restarts and match other devices.
-    const readAuth = channelServerUrl ? { serverUrl: channelServerUrl, token: server?.token } : null;
-    if (readAuth) markRealmChannelRead(readAuth, channelId);
     return () => {
       debugLog('ChannelScreen', 'unmount-leave', { channelId });
-      if (readAuth) markRealmChannelRead(readAuth, channelId);
       clearTimeout(typingTimerRef.current);
       typingActiveRef.current = false;
       setActiveChannelInStore(null);
@@ -521,6 +517,20 @@ function ChannelScreen() {
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [serverId, channelId, setActiveServer, setLastChannelForServer, setActiveChannelId, setActiveChannelInStore, resetChannelCounts, fetchChannelMessages]);
+
+  // A forum list only previews posts. Reading the list must not mark its posts read.
+  useEffect(() => {
+    if (!channel || channel.type === 'forum') return;
+    resetChannelCounts(channelId);
+    if (selfUser?.accountType === 'central' && channelServerUrl) {
+      void createAuthenticatedApi().post('/api/notifications/read-stream', {
+        streamKind: 'server', streamId: channelServerUrl, subsourceId: channelId,
+      }).catch(() => {});
+    }
+    const readAuth = channelServerUrl ? { serverUrl: channelServerUrl, token: server?.token } : null;
+    if (readAuth) markRealmChannelRead(readAuth, channelId);
+    return () => { if (readAuth) markRealmChannelRead(readAuth, channelId); };
+  }, [channel?.type, channelId, channelServerUrl, server?.token, selfUser?.accountType, resetChannelCounts]);
 
   useFocusEffect(
     useCallback(() => {
@@ -633,7 +643,13 @@ function ChannelScreen() {
 
   const handleScroll = useCallback((event: { nativeEvent: { contentOffset: { y: number } } }) => {
     const offsetY = event.nativeEvent.contentOffset.y;
-    const nextIsOld = offsetY > 9000;
+    const distanceFromLatest = Math.abs(offsetY);
+    if (warpingToCurrentRef.current && distanceFromLatest < 50) {
+      warpingToCurrentRef.current = false;
+    } else if (!warpingToCurrentRef.current && distanceFromLatest > 100) {
+      setHistoryHeadId((current) => current ?? newestMessageIdRef.current);
+    }
+    const nextIsOld = distanceFromLatest > 9000;
     if (nextIsOld !== lastScrollOldRef.current) {
       lastScrollOldRef.current = nextIsOld;
       debugLog('ChannelScreen', 'scroll:old-state-changed', { offsetY, isOld: nextIsOld });
@@ -643,12 +659,31 @@ function ChannelScreen() {
 
   const handleWarpToCurrent = useCallback(() => {
     debugTap('ChannelScreen', 'warp-to-current', { channelId });
+    warpingToCurrentRef.current = true;
+    setHistoryHeadId(null);
     flatListRef.current?.scrollToOffset({ offset: 0, animated: true });
     setIsScrollingOld(false);
   }, [channelId]);
 
-  // FlatList is inverted; reverse array so newest renders at bottom
-  const displayMessages = useMemo(() => [...messages].reverse(), [messages]);
+  // Hold the visible rows while reading history; new messages stay out of
+  // FlatList until returning to the present. Older pages can still load.
+  const displayMessages = useMemo(() => {
+    const reversed = [...messages].reverse();
+    if (!historyHeadId) {
+      frozenMessagesRef.current = null;
+      return reversed;
+    }
+    const headIndex = reversed.findIndex((message) => message.id === historyHeadId);
+    if (headIndex < 0) return reversed;
+    const visible = reversed.slice(headIndex);
+    const previous = frozenMessagesRef.current;
+    if (previous?.length === visible.length && previous.every((message, index) => message === visible[index])) {
+      return previous;
+    }
+    frozenMessagesRef.current = visible;
+    return visible;
+  }, [messages, historyHeadId]);
+  const showOldMessagesBanner = isScrollingOld || Boolean(historyHeadId && messages[messages.length - 1]?.id !== historyHeadId);
 
   const typingText =
     typingUsers.length === 0
@@ -996,6 +1031,7 @@ function ChannelScreen() {
             ) : (
               <>
             {/* Message list (inverted so newest is at bottom) */}
+            <View style={{ flex: 1 }}>
             <SwipeSidebarContainer onOpenSidebar={() => setChannelsSheetOpen(true)} disabled={isTablet}>
             <ServerMentionProvider serverId={serverId ?? ''} serverUrl={channelServerUrl} token={server?.token}>
             <FlatList
@@ -1004,6 +1040,8 @@ function ChannelScreen() {
               keyExtractor={(item) => item.id}
               renderItem={renderItem}
               inverted
+              // Preserve the visible row when an older history page loads.
+              maintainVisibleContentPosition={{ minIndexForVisible: 0, autoscrollToTopThreshold: 50 }}
               onScroll={handleScroll}
               scrollEventThrottle={16}
               onEndReached={handleLoadMore}
@@ -1037,8 +1075,23 @@ function ChannelScreen() {
             />
             </ServerMentionProvider>
             </SwipeSidebarContainer>
-            {/* Old messages banner */}
-            {isScrollingOld && (
+            {(typingText || showOldMessagesBanner) && (
+              <View pointerEvents="box-none" style={styles.messageListOverlays}>
+              {typingText && (
+                <View style={[styles.typingBar, { backgroundColor: theme.colors.bgElev1, borderTopColor: theme.colors.lineSoft }]}>
+                  {singleTypingUser ? (
+                    <Avatar
+                      username={singleTypingUser.displayName ?? singleTypingUser.username}
+                      uri={singleTypingUser.avatar ?? null}
+                      baseUrl={channelServerUrl ?? undefined}
+                      size={20}
+                      showStatus={false}
+                    />
+                  ) : null}
+                  <Text variant="caption" color={theme.colors.text3}>{typingText}</Text>
+                </View>
+              )}
+              {showOldMessagesBanner && (
               <View style={[styles.oldMessagesBanner, { backgroundColor: theme.colors.bgElev1, borderTopColor: theme.colors.lineSoft }]}>
                 <Text variant="caption" color={theme.colors.text3} style={{ flex: 1 }}>
                   You're viewing old messages
@@ -1049,25 +1102,10 @@ function ChannelScreen() {
                   </Text>
                 </TouchableOpacity>
               </View>
+              )}
+              </View>
             )}
-
-        {/* Typing indicator */}
-        {typingText ? (
-          <View style={[styles.typingBar, { borderTopColor: theme.colors.lineSoft }]}>
-            {singleTypingUser ? (
-              <Avatar
-                username={singleTypingUser.displayName ?? singleTypingUser.username}
-                uri={singleTypingUser.avatar ?? null}
-                baseUrl={channelServerUrl ?? undefined}
-                size={20}
-                showStatus={false}
-              />
-            ) : null}
-            <Text variant="caption" color={theme.colors.text3}>
-              {typingText}
-            </Text>
-          </View>
-        ) : null}
+            </View>
 
         {replyToMessage && (
           <View style={[styles.replyBar, { backgroundColor: theme.colors.bgElev1, borderTopColor: theme.colors.lineSoft }]}>
@@ -1170,7 +1208,6 @@ function ChannelScreen() {
                           member={member}
                           theme={theme}
                           channelServerUrl={channelServerUrl}
-                          onPress={() => router.push({ pathname: '/profile/[userId]', params: { userId: member.id, context: 'server' } })}
                         />
                       ))}
                     </View>
@@ -1517,6 +1554,13 @@ const styles = StyleSheet.create({
     paddingVertical: 10,
     borderTopWidth: StyleSheet.hairlineWidth,
     gap: 10,
+  },
+  messageListOverlays: {
+    position: 'absolute',
+    right: 0,
+    bottom: 0,
+    left: 0,
+    zIndex: 1,
   },
   typingBar: {
     flexDirection: 'row',

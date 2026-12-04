@@ -65,11 +65,11 @@ test('decrypt failure shows a recovery explanation when the device already has a
   expect(screen.getByRole('button', { name: 'Retry key sync' })).toBeTruthy();
 });
 
-test('older decrypt failure stays visible without offering an ineffective peer key request', async () => {
+test('an unsupported payload shows a generic failure without offering peer key recovery', async () => {
   mockManifest.mockResolvedValue({ activeKeyVersion: null, devices: [] });
   mockGet.mockResolvedValue({ data: { incoming: null, outgoing: null } });
-  const screen = await render(<DMKeyRecoveryPanel conversationId="dm" otherUsername="Bob" onIncomingChange={jest.fn()} decryptFailure={1} />);
-  await waitFor(() => expect(screen.getByText('Older message cannot be decrypted')).toBeTruthy());
+  const screen = await render(<DMKeyRecoveryPanel conversationId="dm" otherUsername="Bob" onIncomingChange={jest.fn()} decryptFailure="unknown" />);
+  await waitFor(() => expect(screen.getByText('Unable to decrypt this DM')).toBeTruthy());
   expect(screen.queryByText('Request decrypt')).toBeNull();
 });
 

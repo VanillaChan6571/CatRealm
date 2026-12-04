@@ -174,6 +174,9 @@ export interface Category {
 
 export interface MessageAttachment {
   url: string;
+  encrypted?: boolean;
+  attachmentId?: string | null;
+  keyVersion?: number | null;
   mime?: string | null;
   type?: string | null;
   size?: number | null;
@@ -442,6 +445,7 @@ export interface ForumPost {
   author_display_name: string | null;
   preview_content: string;
   reply_count: number;
+  unread_count?: number;
   cover_image: string | null;
   body_attachments?: MessageAttachment[] | null;
 }

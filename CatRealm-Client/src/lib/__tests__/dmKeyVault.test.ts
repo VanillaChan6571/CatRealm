@@ -5,15 +5,18 @@ import { AxiosError } from 'axios';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 const mock = vi.hoisted(() => ({
-  get: vi.fn(), post: vi.fn(),
+  get: vi.fn(), post: vi.fn(), activeSecret: vi.fn(),
   state: { user: { id: 'alice', accountType: 'central' }, token: '' } as { user: { id: string; accountType: string }; token: string },
   deviceId: 'device-aaaaaaaaaaaaaaaa',
 }));
 vi.mock('../authApi', () => ({ createAuthenticatedApi: () => ({ get: mock.get, post: mock.post }) }));
 vi.mock('../deviceIdentity', () => ({ getLocalDeviceId: () => mock.deviceId }));
 vi.mock('../../stores/authStore', () => ({ useAuthStore: { getState: () => mock.state } }));
+vi.mock('../../messaging/crypto/dmKeyStore', () => ({
+  fetchActiveConversationSecretForCurrentDevice: mock.activeSecret,
+}));
 
-import { auditCurrentDMVault, ensureDMVaultReady, getLegacyDMKeyDiagnostics, getVaultConversationSecret, lockDMVault, refreshLegacyDMKeyNotice, saveVaultConversationSecret, useDMVaultStatus } from '../dmKeyVault';
+import { auditCurrentDMVault, dismissLegacyDMKeyNotice, ensureDMVaultReady, getLegacyDMKeyDiagnostics, getVaultConversationSecret, lockDMVault, refreshLegacyDMKeyNotice, reviewLegacyDMConversations, saveVaultConversationSecret, secureVerifiedLegacyDMKeys, useDMVaultStatus } from '../dmKeyVault';
 
 const secret = btoa(String.fromCharCode(...new Uint8Array(32).fill(7)));
 const conversationSecret = btoa(String.fromCharCode(...new Uint8Array(32).fill(9)));
@@ -24,12 +27,13 @@ function signIn(userId: string, sessionId = 'session-1') {
 }
 
 beforeEach(() => {
-  lockDMVault();
   localStorage.clear();
+  lockDMVault();
   Object.defineProperty(globalThis, 'indexedDB', { configurable: true, value: new IDBFactory() });
   Object.defineProperty(globalThis, 'crypto', { configurable: true, value: webcrypto });
   mock.get.mockReset().mockResolvedValue({ data: { secret, secretId: 'secret-1' } });
   mock.post.mockReset().mockResolvedValue({ data: { secret, secretId: 'secret-1' } });
+  mock.activeSecret.mockReset().mockResolvedValue(null);
   signIn('alice');
 });
 
@@ -78,6 +82,108 @@ describe('DM key vault', () => {
     expect(await getVaultConversationSecret('unavailable', 1)).toBe(conversationSecret);
   });
 
+  it('names only old key entries matching conversations returned for the current account', async () => {
+    const ownKey = 'catrealm.dm-conversation-secret.own.1';
+    const otherKey = 'catrealm.dm-conversation-secret.other.1';
+    localStorage.setItem(ownKey, conversationSecret);
+    localStorage.setItem('catrealm.dm-conversation-secret.own.2', conversationSecret);
+    localStorage.setItem(otherKey, conversationSecret);
+    mock.get.mockResolvedValue({ data: [{ id: 'own', otherUsername: 'friend' }] });
+
+    expect(await reviewLegacyDMConversations()).toEqual({
+      entries: 3,
+      matches: [{ username: 'friend', entries: 2 }],
+      unidentified: 1,
+    });
+    expect(mock.get).toHaveBeenCalledWith('/api/dms/conversations');
+    expect(localStorage.getItem(ownKey)).toBe(conversationSecret);
+    expect(localStorage.getItem(otherKey)).toBe(conversationSecret);
+  });
+
+  it('moves an old plaintext copy only when it matches this device’s active server envelope', async () => {
+    const legacyKey = 'catrealm.dm-conversation-secret.own.1';
+    localStorage.setItem(legacyKey, conversationSecret);
+    mock.activeSecret.mockResolvedValue(conversationSecret);
+    mock.get.mockImplementation((path: string) => {
+      if (path === '/api/dms/conversations') return Promise.resolve({ data: [{ id: 'own', otherUserId: 'friend' }] });
+      return Promise.resolve({ data: { secret, secretId: 'secret-1' } });
+    });
+
+    expect(await secureVerifiedLegacyDMKeys()).toEqual({ secured: 1, remaining: 0 });
+    expect(mock.activeSecret).toHaveBeenCalledWith('own', 1);
+    expect(localStorage.getItem(legacyKey)).toBeNull();
+    lockDMVault();
+    expect(await getVaultConversationSecret('own', 1)).toBe(conversationSecret);
+  });
+
+  it('keeps a stale old key that differs from the active server envelope', async () => {
+    const legacyKey = 'catrealm.dm-conversation-secret.own.1';
+    localStorage.setItem(legacyKey, conversationSecret);
+    mock.activeSecret.mockResolvedValue(secret);
+    mock.get.mockImplementation((path: string) => {
+      if (path === '/api/dms/conversations') return Promise.resolve({ data: [{ id: 'own', otherUserId: 'friend' }] });
+      return Promise.resolve({ data: { secret, secretId: 'secret-1' } });
+    });
+
+    expect(await secureVerifiedLegacyDMKeys()).toEqual({ secured: 0, remaining: 1 });
+    expect(localStorage.getItem(legacyKey)).toBe(conversationSecret);
+    expect(await getVaultConversationSecret('own', 1)).toBeNull();
+    expect(mock.get).not.toHaveBeenCalledWith('/api/dms/friend/messages', expect.anything());
+  });
+
+  it('does not move a key naming a conversation outside this account', async () => {
+    const legacyKey = 'catrealm.dm-conversation-secret.other.1';
+    localStorage.setItem(legacyKey, conversationSecret);
+    mock.get.mockImplementation((path: string) => path === '/api/dms/conversations'
+      ? Promise.resolve({ data: [{ id: 'own', otherUserId: 'friend' }] })
+      : Promise.resolve({ data: { secret, secretId: 'secret-1' } }));
+
+    expect(await secureVerifiedLegacyDMKeys()).toEqual({ secured: 0, remaining: 1 });
+    expect(localStorage.getItem(legacyKey)).toBe(conversationSecret);
+    expect(await getVaultConversationSecret('other', 1)).toBeNull();
+  });
+
+  it('removes a plaintext copy that exactly matches an existing encrypted vault record', async () => {
+    await saveVaultConversationSecret('own', 1, conversationSecret);
+    const legacyKey = 'catrealm.dm-conversation-secret.own.1';
+    localStorage.setItem(legacyKey, conversationSecret);
+    mock.get.mockImplementation((path: string) => path === '/api/dms/conversations'
+      ? Promise.resolve({ data: [{ id: 'own', otherUserId: 'friend' }] })
+      : Promise.resolve({ data: { secret, secretId: 'secret-1' } }));
+
+    expect(await secureVerifiedLegacyDMKeys()).toEqual({ secured: 1, remaining: 0 });
+    expect(localStorage.getItem(legacyKey)).toBeNull();
+    expect(mock.activeSecret).not.toHaveBeenCalled();
+  });
+
+  it('keeps the old copy if the account changes during active-envelope verification', async () => {
+    const legacyKey = 'catrealm.dm-conversation-secret.own.1';
+    localStorage.setItem(legacyKey, conversationSecret);
+    let release!: (value: string) => void;
+    mock.activeSecret.mockImplementation(() => new Promise(resolve => { release = resolve; }));
+    mock.get.mockImplementation((path: string) => {
+      if (path === '/api/dms/conversations') return Promise.resolve({ data: [{ id: 'own', otherUserId: 'friend' }] });
+      return Promise.resolve({ data: { secret, secretId: 'secret-1' } });
+    });
+    const migration = secureVerifiedLegacyDMKeys();
+    await vi.waitFor(() => expect(release).toBeTypeOf('function'));
+    signIn('bob');
+    release(conversationSecret);
+    await expect(migration).rejects.toThrow('Account changed');
+    expect(localStorage.getItem(legacyKey)).toBe(conversationSecret);
+  });
+
+  it('does not return old key matches after the account changes during lookup', async () => {
+    localStorage.setItem('catrealm.dm-conversation-secret.own.1', conversationSecret);
+    let release!: (value: { data: { id: string; otherUsername: string }[] }) => void;
+    mock.get.mockImplementation(() => new Promise(resolve => { release = resolve; }));
+    const review = reviewLegacyDMConversations();
+    await vi.waitFor(() => expect(release).toBeTypeOf('function'));
+    signIn('bob');
+    release({ data: [{ id: 'own', otherUsername: 'friend' }] });
+    await expect(review).rejects.toThrow('Account changed');
+  });
+
   it('discards an audit result if the account changes during a manifest check', async () => {
     await saveVaultConversationSecret('conversation', 1, conversationSecret);
     let release!: (value: { data: { participantUserIds: string[] } }) => void;
@@ -109,7 +215,7 @@ describe('DM key vault', () => {
     await ensureDMVaultReady();
     expect(localStorage.getItem(legacyKey)).toBe(conversationSecret);
     expect(await getVaultConversationSecret('conversation', 1)).toBeNull();
-    expect(useDMVaultStatus.getState().reason).toContain('need review');
+    expect(useDMVaultStatus.getState().reason).toContain('old plaintext DM key copies');
     expect(useDMVaultStatus.getState().issue).toBe('legacy');
     expect(useDMVaultStatus.getState().cannotSave).toBe(false);
     expect(getLegacyDMKeyDiagnostics()).toEqual({
@@ -166,6 +272,30 @@ describe('DM key vault', () => {
     refreshLegacyDMKeyNotice();
     expect(useDMVaultStatus.getState().issue).toBe('legacy');
     expect(localStorage.getItem('catrealm.dm-conversation-secret.conversation.1')).toBe(conversationSecret);
+  });
+
+  it('keeps the reminder through account switches until explicitly dismissed, then returns for new old keys', () => {
+    const oldKey = 'catrealm.dm-conversation-secret.conversation.1';
+    localStorage.setItem(oldKey, conversationSecret);
+    refreshLegacyDMKeyNotice();
+    lockDMVault();
+    signIn('bob');
+    expect(useDMVaultStatus.getState().issue).toBe('legacy');
+    dismissLegacyDMKeyNotice();
+    expect(useDMVaultStatus.getState().issue).toBeNull();
+    expect(localStorage.getItem(oldKey)).toBe(conversationSecret);
+    lockDMVault();
+    refreshLegacyDMKeyNotice();
+    expect(useDMVaultStatus.getState().issue).toBeNull();
+    const replacement = btoa(String.fromCharCode(...new Uint8Array(32).fill(8)));
+    localStorage.setItem(oldKey, replacement);
+    refreshLegacyDMKeyNotice();
+    expect(useDMVaultStatus.getState().issue).toBe('legacy');
+    dismissLegacyDMKeyNotice();
+    expect(useDMVaultStatus.getState().issue).toBeNull();
+    localStorage.setItem('catrealm.dm-conversation-secret.another.1', conversationSecret);
+    refreshLegacyDMKeyNotice();
+    expect(useDMVaultStatus.getState().issue).toBe('legacy');
   });
 
   it('keeps a mismatched vault intact and refuses to migrate keys from another owner', async () => {

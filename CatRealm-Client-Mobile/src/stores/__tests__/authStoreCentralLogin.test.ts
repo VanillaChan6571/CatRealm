@@ -32,12 +32,22 @@ jest.mock('expo-crypto', () => {
   };
 });
 jest.mock('@react-native-async-storage/async-storage', () => ({
-  __esModule: true, default: { getItem: async () => null, getAllKeys: async () => [], multiRemove: async () => {} },
+  __esModule: true, default: {
+    getItem: async () => null, getAllKeys: async () => [],
+    setItem: async () => {}, removeItem: async () => {}, multiRemove: async () => {},
+  },
 }));
-jest.mock('axios', () => ({
-  __esModule: true,
-  default: { post: (...args: unknown[]) => mockPost(...args), get: (...args: unknown[]) => mockGet(...args), isAxiosError: () => false },
-}));
+jest.mock('axios', () => {
+  const client = {
+    post: (...args: unknown[]) => mockPost(...args),
+    get: (...args: unknown[]) => mockGet(...args),
+    interceptors: { request: { use: jest.fn() }, response: { use: jest.fn() } },
+  };
+  return {
+    __esModule: true,
+    default: { ...client, create: () => client, isAxiosError: () => false },
+  };
+});
 jest.mock('@/lib/socket', () => ({ disconnectSocket: jest.fn() }));
 jest.mock('@/lib/pushNotifications', () => ({ unregisterPushToken: jest.fn(), unregisterVoipPushToken: jest.fn() }));
 jest.mock('@/lib/resetAllStores', () => ({ resetAllStores: jest.fn() }));
