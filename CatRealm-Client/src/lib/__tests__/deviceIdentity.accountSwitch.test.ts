@@ -75,16 +75,24 @@ describe('device keys across account switches', () => {
     expect(asHex(getLocalDmPrivateKey())).toBe(otherKey);
   });
 
-  it('preserves old plaintext DM keys even when sign-out markers match a removed device', () => {
+  it('erases old plaintext DM keys on device removal while preserving another account device', () => {
     const oldKey = 'catrealm.dm-conversation-secret.conversation.1';
     const value = btoa(String.fromCharCode(...new Uint8Array(32).fill(9)));
     localStorage.setItem(oldKey, value);
     localStorage.setItem('catrealm.dm-conversation-secret-owner', 'alice');
     localStorage.setItem('catrealm.dm-conversation-secret-device', DEVICE_A);
+    localStorage.setItem('catrealm.dm-legacy-notice-dismissed', 'old-notice');
+    adoptCentralSessionDevice(sessionToken(DEVICE_A));
+    getLocalDmPrivateKey();
+    adoptCentralSessionDevice(sessionToken(DEVICE_B));
+    const otherKey = asHex(getLocalDmPrivateKey());
     adoptCentralSessionDevice(sessionToken(DEVICE_A));
     clearLocalDeviceIdentity('alice');
-    expect(localStorage.getItem(oldKey)).toBe(value);
+    expect(localStorage.getItem(oldKey)).toBeNull();
+    expect(localStorage.getItem('catrealm.dm-conversation-secret-owner')).toBeNull();
+    expect(localStorage.getItem('catrealm.dm-conversation-secret-device')).toBeNull();
+    expect(localStorage.getItem('catrealm.dm-legacy-notice-dismissed')).toBeNull();
     adoptCentralSessionDevice(sessionToken(DEVICE_B));
-    expect(localStorage.getItem(oldKey)).toBe(value);
+    expect(asHex(getLocalDmPrivateKey())).toBe(otherKey);
   });
 });

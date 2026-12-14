@@ -1,5 +1,7 @@
 mod app_security;
 mod capture;
+#[cfg(any(windows, test))]
+mod game_activity_catalog;
 mod commands;
 mod native_voice;
 mod screen_publish;
@@ -380,6 +382,7 @@ pub fn run() {
             commands::diagnostics::voice_debug_log,
             commands::diagnostics::set_voice_debug_console_enabled,
             commands::game_activity::get_game_activity_state,
+            commands::game_activity::save_game_process_json,
             commands::game_activity::set_game_activity_enabled,
             commands::game_activity::invalidate_game_activity_catalog,
             commands::capture::desktop_sources,

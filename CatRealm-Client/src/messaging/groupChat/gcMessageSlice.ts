@@ -1,5 +1,6 @@
 import { apiErrorMessage } from '../../lib/apiErrors';
 import { authApi } from '../../lib/authApi';
+import { dismissDesktopNotifications } from '../../lib/desktopNotifications';
 import { useAuthStore } from '../../stores/authStore';
 import type { GroupChatMessage, GroupChatReaction } from '../../types';
 import { normalizeGCReactions as normalizeReactions, decryptServerMessage } from '../normalizers/groupChatNormalizers';
@@ -94,6 +95,7 @@ export function createGCMessageSlice(set: GCSet, get: GCGet): GCMessageSlice {
       set((s) => ({
         groups: s.groups.map((g) => (g.id === groupId ? { ...g, unreadCount: 0 } : g)),
       }));
+      dismissDesktopNotifications('group', groupId);
     } catch {
       // best effort
     }
@@ -104,8 +106,15 @@ export function createGCMessageSlice(set: GCSet, get: GCGet): GCMessageSlice {
     if (!groupId) return;
     try {
       if (!get().groupKeysById[groupId]?.length) await get().loadGroupKeys(groupId);
-      const detail = get().groupDetailsById[groupId] || null;
-      if (!detail) void get().loadGroupDetail(groupId);
+      // Live payloads carry no sender name, so it comes from the member list.
+      // Wait for it when it is missing (group not opened since launch) or the
+      // sender is new, or the message is stored as from "unknown".
+      let detail = get().groupDetailsById[groupId] || null;
+      const senderId = typeof payload.senderId === 'string' ? payload.senderId : null;
+      if (!detail || (senderId && !detail.members?.some((member) => member.id === senderId))) {
+        await get().loadGroupDetail(groupId);
+        detail = get().groupDetailsById[groupId] || detail;
+      }
       const msg = await decryptServerMessage(
         {
           id: payload.id,
@@ -130,7 +139,9 @@ export function createGCMessageSlice(set: GCSet, get: GCGet): GCMessageSlice {
         detail?.members,
       );
       set((s) => {
-        const isActive = s.activeGroupId === groupId;
+        // activeGroupId stays set (loadGroups pre-selects one) while you are
+        // elsewhere, so only count the message as read while the view is open.
+        const isActive = s.groupViewOpen && s.activeGroupId === groupId;
         const currentUserId = useAuthStore.getState().user?.id;
         const isSystemMessage = msg.messageType === 'system';
         return {
@@ -148,7 +159,7 @@ export function createGCMessageSlice(set: GCSet, get: GCGet): GCMessageSlice {
             : g),
         };
       });
-      if (get().activeGroupId === groupId) {
+      if (get().groupViewOpen && get().activeGroupId === groupId) {
         void get().markAsRead(groupId);
       }
     } catch {

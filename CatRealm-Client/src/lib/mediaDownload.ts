@@ -4,6 +4,15 @@
  * still be saved by hand.
  */
 export async function downloadMediaUrl(url: string, name: string): Promise<void> {
+  // Decrypted DM media uses a short-lived blob URL. Download it directly; never
+  // fall back to opening plaintext in a browser tab if saving fails.
+  if (url.startsWith('blob:')) {
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = name;
+    a.click();
+    return;
+  }
   try {
     const response = await fetch(url);
     if (!response.ok) throw new Error(`HTTP ${response.status}`);

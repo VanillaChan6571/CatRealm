@@ -2,7 +2,6 @@ import { useEffect, useMemo, useState } from 'react';
 import axios from 'axios';
 import { useTranslation } from 'react-i18next';
 import { Modal } from '../ui/Modal';
-import { Button } from '../ui/Button';
 import { useUIStore } from '../../stores/uiStore';
 import { useAuthStore } from '../../stores/authStore';
 import { useServerStore } from '../../stores/serverStore';
@@ -25,11 +24,17 @@ import { ProfileNowPlayingCard } from '../profile/ProfileNowPlayingCard';
 import { normalizeNowPlaying, nowPlayingActivityText, useNowPlayingStore } from '../../stores/nowPlayingStore';
 import { ProfileMemberSince } from '../profile/ProfileMemberSince';
 import { ProfileMutualServers } from '../profile/ProfileMutualServers';
+import { ProfileMutualFriends } from '../profile/ProfileMutualFriends';
 import { ProfileRoles } from '../profile/ProfileRoles';
 import { ProfileNotes } from '../profile/ProfileNotes';
 import { BotProfileSettings } from '../bots/BotProfileSettings';
 import { ProfileNickname } from '../profile/ProfileNickname';
 import { ProfileSafetyReportModal } from '../profile/ProfileSafetyReportModal';
+import { ProfileTriptych, ProfileTriptychSkeleton } from '../profile/ProfileTriptych';
+import { ProfileImmersiveView } from '../profile/ProfileImmersiveView';
+import { normalizeProfileCards, type ProfileCardConfig } from '../../lib/profileCards';
+import { normalizeProfileScreens, type ProfileScreensConfig } from '../../lib/profileScreens';
+
 
 type RawProfile = Partial<Profile> & {
   display_name?: string | null;
@@ -119,6 +124,7 @@ function normalizeProfileResponse(raw: RawProfile): Profile {
     clients: raw.clients,
     badges,
     nowPlaying: normalizeNowPlaying(raw.nowPlaying),
+    streakDays: raw.streakDays,
   };
 }
 
@@ -155,20 +161,20 @@ function normalizeSocialProfileConfig(value: unknown): Profile['socialProfileCon
       .filter(Boolean) as NonNullable<NonNullable<Profile['socialProfileConfig']>['links']>
     : [];
 
-  return favoriteRealm || links.length > 0 ? { favoriteRealm, links } : null;
+  const cards = normalizeProfileCards(data.cards);
+  const screens = normalizeProfileScreens(data.screens);
+  return favoriteRealm || links.length > 0 || cards.length > 0 || screens
+    ? { favoriteRealm, links, ...(cards.length > 0 ? { cards } : {}), ...(screens ? { screens } : {}) }
+    : null;
 }
 
-function hasEnabledFullSocialProfile(profile: Profile | null): boolean {
-  return profile?.accountType === 'central' && profile.socialProfileEnabled === true;
-}
 
 export function ProfileViewerModal() {
   const { t } = useTranslation();
   const activeModal = useUIStore((s) => s.activeModal);
   const closeModal = useUIStore((s) => s.closeModal);
   const openModal = useUIStore((s) => s.openModal);
-  const openFullscreenView = useUIStore((s) => s.openFullscreenView);
-  const modalData = useUIStore((s) => s.modalData) as { userId: string } | null;
+  const modalData = useUIStore((s) => s.modalData) as { userId: string; profileContext?: 'central' | 'server' } | null;
   const serverUrl = useAuthStore((s) => s.serverUrl);
   const token = useAuthStore((s) => s.token);
   const viewer = useAuthStore((s) => s.user);
@@ -179,9 +185,12 @@ export function ProfileViewerModal() {
   const friends = useFriendStore((s) => s.friends);
   const nowPlayingByUser = useNowPlayingStore((s) => s.byUserId);
   const dmConversations = useDMStore((s) => s.conversations);
-  const catLabFullProfileButton = useSettingsStore((s) => s.catLabFullProfileButton);
+  const catLabProfileTriptych = useSettingsStore((s) => s.catLabProfileTriptych);
 
   const [profile, setProfile] = useState<Profile | null>(null);
+  // Last loaded profile, kept so the Cat Lab triptych stays mounted (screens
+  // turned edge-on) while a Central/realm switch reloads.
+  const [lastLoaded, setLastLoaded] = useState<{ userId: string; profile: Profile } | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [assignedRoles, setAssignedRoles] = useState<Role[]>([]);
@@ -192,7 +201,11 @@ export function ProfileViewerModal() {
   const [resolvedBanner, setResolvedBanner] = useState<string | null>(null);
   const [fallbackBanner, setFallbackBanner] = useState<string | null>(null);
   const [bannerFailed, setBannerFailed] = useState(false);
-  const [viewContext, setViewContext] = useState<'server' | 'central'>('server');
+  const [selectedViewContext, setSelectedViewContext] = useState<{
+    modalData: typeof modalData;
+    serverUrl: string | null;
+    value: 'server' | 'central';
+  } | null>(null);
   const [isFriend, setIsFriend] = useState(false);
   const [profileReportOpen, setProfileReportOpen] = useState(false);
   const [hasPendingRequest, setHasPendingRequest] = useState(false);
@@ -204,9 +217,18 @@ export function ProfileViewerModal() {
   const [inviteError, setInviteError] = useState<string | null>(null);
   const [inviteLink, setInviteLink] = useState<string | null>(null);
   const [inviteCopied, setInviteCopied] = useState(false);
-  const [fullProfileUnavailableOpen, setFullProfileUnavailableOpen] = useState(false);
 
   const { isBlocked, blockUser, unblockUser } = useBlockedUsersStore();
+
+  // Opening a Central friend while a Realm is active must use Central on the
+  // first render, before effects start the profile request.
+  const viewContext = selectedViewContext?.modalData === modalData
+    && selectedViewContext.serverUrl === activeServerUrl
+    ? selectedViewContext.value
+    : (modalData?.profileContext ?? (activeServerUrl ? 'server' : 'central'));
+  const setViewContext = (value: 'server' | 'central') => {
+    setSelectedViewContext({ modalData, serverUrl: activeServerUrl, value });
+  };
 
   const isOwnProfile = !!viewer && (
     viewer.id === modalData?.userId ||
@@ -232,13 +254,6 @@ export function ProfileViewerModal() {
         token,
       }]
       : []);
-
-  useEffect(() => {
-    if (activeModal !== 'profileView' || !modalData?.userId) return;
-    // Reset context when opening a profile or when the active server changes.
-    setViewContext(activeServerUrl ? 'server' : 'central');
-    setFullProfileUnavailableOpen(false);
-  }, [activeModal, modalData?.userId, activeServerUrl]);
 
   useEffect(() => {
     if (activeModal !== 'profileView' || !modalData?.userId) return;
@@ -302,10 +317,13 @@ export function ProfileViewerModal() {
       if (cancelled || !loadedProfile) return;
 
       if (loadedProfile.accountType === 'central' && canUseCentralApi) {
-        const centralLookupId = loadedProfile.centralId || (useCentralAuthApi ? loadedProfile.id : null);
-        if (centralLookupId) {
+        if (useCentralAuthApi) {
+          // The primary response already came from Central. Reuse it instead
+          // of spending another profile request on the same person.
+          centralProfile = loadedProfile;
+        } else if (loadedProfile.centralId) {
           try {
-            const centralRes = await createAuthenticatedApi().get(`/api/profile/${centralLookupId}`);
+            const centralRes = await createAuthenticatedApi().get(`/api/profile/${loadedProfile.centralId}`);
             centralProfile = normalizeProfileResponse(centralRes.data as RawProfile);
           } catch {
             centralProfile = null;
@@ -316,6 +334,7 @@ export function ProfileViewerModal() {
       loadedProfile = mergeCentralProfileIntoLoadedProfile(loadedProfile, centralProfile);
 
       setProfile(loadedProfile);
+      setLastLoaded({ userId: modalData.userId, profile: loadedProfile });
 
       const serverBanner = loadedProfile.banner ?? null;
       if (serverBanner) {
@@ -403,10 +422,6 @@ export function ProfileViewerModal() {
   const centralActionUserId = profile?.accountType === 'central'
     ? (profile.centralId || profile.id)
     : null;
-  const showFullProfileButton = !!catLabFullProfileButton
-    && !inCentralContext
-    && !!centralActionUserId;
-  const showMainSocialProfileButton = isOwnProfile && profile?.accountType === 'central';
 
   const handleSetRoles = async (nextRoleIds: string[]) => {
     if (!modalData?.userId || !canManageRoles) return;
@@ -453,30 +468,14 @@ export function ProfileViewerModal() {
     setViewContext('central');
   };
 
-  const handleViewFullProfile = () => {
-    if (!hasEnabledFullSocialProfile(profile)) {
-      setFullProfileUnavailableOpen(true);
-      return;
-    }
-
-    handleViewMainProfile();
-  };
 
   const handleViewServerProfile = () => {
     if (!activeServerUrl) return;
     setViewContext('server');
   };
 
-  const handleEditMainSocialProfile = () => {
-    openFullscreenView('socialProfileEditor');
-  };
 
   const handleCloseProfileModal = () => {
-    if (fullProfileUnavailableOpen) {
-      setFullProfileUnavailableOpen(false);
-      return;
-    }
-
     closeModal();
   };
 
@@ -690,36 +689,8 @@ export function ProfileViewerModal() {
       activityStartedAt: null,
     }
     : headerProfile;
-  const profileModalTitle = inCentralContext
-    ? 'Main Profile'
-    : activeServerName
-      ? `Server Profile - ${activeServerName}`
-      : 'Server Profile';
-
-  return (
-    <Modal
-      open={activeModal === 'profileView'}
-      onClose={handleCloseProfileModal}
-      title={profileModalTitle}
-      className="w-full max-w-5xl h-[min(92vh,980px)]"
-    >
-      <div className="space-y-4">
-        {loading && <p className="text-sm text-text-muted">{t('profile.loading')}</p>}
-        {error && <p className="text-sm text-danger">{error}</p>}
-        {!loading && !error && profile && (
-          <>
-            {/* Profile Header */}
-            <ProfileHeader
-              inCentralContext={inCentralContext}
-              profile={headerSummaryProfile || profile}
-              resolvedAvatar={resolvedAvatar}
-              resolvedBanner={resolvedBanner}
-              bannerFailed={bannerFailed}
-              onBannerError={handleBannerError}
-            />
-
-            {/* Action Buttons */}
-            <ProfileActionButtons
+  const actionButtons = profile ? (
+    <ProfileActionButtons
               profile={profile}
               isOwnProfile={isOwnProfile}
               isBlocked={userIsBlocked}
@@ -727,11 +698,7 @@ export function ProfileViewerModal() {
               hasPendingRequest={hasPendingRequest}
               inCentralContext={inCentralContext}
               canViewServerProfile={canViewServerProfile}
-              showFullProfileButton={showFullProfileButton}
-              showMainSocialProfileButton={showMainSocialProfileButton}
               onMessage={handleMessage}
-              onViewFullProfile={handleViewFullProfile}
-              onEditMainSocialProfile={handleEditMainSocialProfile}
               onFriendRequest={handleFriendRequest}
               onRemoveFriend={handleRemoveFriend}
               onBlock={handleBlock}
@@ -742,19 +709,9 @@ export function ProfileViewerModal() {
               onCopyUserId={handleCopyUserId}
               onReport={() => setProfileReportOpen(true)}
             />
+  ) : null;
 
-            <ProfileSafetyReportModal open={profileReportOpen} subjectUserId={centralActionUserId || profile.id} subjectLabel={profile.displayName || profile.username} onClose={() => setProfileReportOpen(false)} />
-
-            {gameActivity && (
-              <ProfileGameActivityCard
-                title={gameActivity.title}
-                startedAt={gameActivity.startedAt}
-              />
-            )}
-
-            {nowPlaying && <ProfileNowPlayingCard track={nowPlaying} />}
-
-            {invitePanelOpen && !profile.isBot && (
+  const invitePanel = profile && invitePanelOpen && !profile.isBot ? (
               <div className="rounded-lg border border-border bg-bg-input p-3 space-y-3">
                 <div className="flex items-center justify-between">
                   <p className="text-sm font-semibold text-text-primary">{t('profile.inviteToServer')}</p>
@@ -835,7 +792,192 @@ export function ProfileViewerModal() {
                   />
                 )}
               </div>
+  ) : null;
+
+  const canSwitchProfileContext = canViewServerProfile && !!centralActionUserId;
+  const cardsSaveBlockedReason = viewer?.accountType === 'central' && profile?.accountType === 'central'
+    ? null
+    : 'Profile cards and screen styles are saved to your CatRealm Central account, so they can\'t be saved from a local realm account.';
+
+  // Central's PUT /api/profile/me rewrites the bio and the whole social config,
+  // so read the current Central values and change only the given keys.
+  const saveSocialConfigPatch = async (patch: Partial<Pick<NonNullable<Profile['socialProfileConfig']>, 'favoriteRealm' | 'links'>> & { cards?: ProfileCardConfig[]; screens?: ProfileScreensConfig | null }) => {
+    if (cardsSaveBlockedReason) throw new Error(cardsSaveBlockedReason);
+    const authApi = createAuthenticatedApi();
+    const current = (await authApi.get('/api/profile/me')).data ?? {};
+    const currentConfig = normalizeSocialProfileConfig(current.socialProfileConfig ?? current.social_profile_config);
+    const res = await authApi.put('/api/profile/me', {
+      bio: typeof current.bio === 'string' ? current.bio : '',
+      socialProfileConfig: { ...(currentConfig ?? {}), ...patch },
+    });
+    const savedConfig = normalizeSocialProfileConfig(res.data?.socialProfileConfig ?? res.data?.social_profile_config);
+    setProfile((prev) => (prev ? { ...prev, socialProfileConfig: savedConfig } : prev));
+  };
+
+  const handleUploadScreenImage = async (file: File) => {
+    if (cardsSaveBlockedReason) throw new Error(cardsSaveBlockedReason);
+    const form = new FormData();
+    form.append('image', file);
+    try {
+      const res = await createAuthenticatedApi().post('/api/profile/me/screen-image', form, {
+        headers: { 'Content-Type': 'multipart/form-data' },
+      });
+      if (typeof res.data?.path !== 'string') throw new Error('Upload failed.');
+      return res.data.path as string;
+    } catch (err) {
+      const message = axios.isAxiosError(err) ? err.response?.data?.error : null;
+      throw new Error(message || (err instanceof Error ? err.message : 'Upload failed.'));
+    }
+  };
+  // `profile` still holds the previous person on the first render after a new
+  // profile is opened (the reset happens in an effect), so only show a profile
+  // loaded for the user being opened. While their next load runs (a
+  // Central/realm switch), keep showing their last copy.
+  const loadedForOpenUser = !!lastLoaded && lastLoaded.userId === modalData?.userId;
+  const triptychProfile = loadedForOpenUser
+    ? (profile ?? (loading ? lastLoaded.profile : null))
+    : null;
+  const triptych = catLabProfileTriptych && triptychProfile && !error ? (
+    <ProfileTriptych
+      profile={triptychProfile}
+      inCentralContext={inCentralContext}
+      personalRoles={isPrivateRolesContext}
+      canSwitchContext={canSwitchProfileContext}
+      realmName={activeServerName}
+      busy={loading}
+      onSwitchContext={() => setViewContext(inCentralContext ? 'server' : 'central')}
+      header={(
+        <ProfileHeader
+          inCentralContext={inCentralContext}
+          profile={headerSummaryProfile || triptychProfile}
+          resolvedAvatar={resolvedAvatar}
+          resolvedBanner={resolvedBanner}
+          bannerFailed={bannerFailed}
+          onBannerError={handleBannerError}
+          squareAvatar
+        />
+      )}
+      actions={actionButtons}
+      bio={(
+        <ProfileBioEditor
+          bio={triptychProfile.bio}
+          isOwnProfile={isOwnProfile}
+          inCentralContext={inCentralContext || triptychProfile.accountType === 'central'}
+          onUpdate={handleBioUpdate}
+        />
+      )}
+      memberSince={(triptychProfile.accountType === 'central' && triptychProfile.centralJoinDate)
+        || (triptychProfile.serverJoinDate && activeServerUrl)
+        || (triptychProfile.ongoingInfractions ?? []).length > 0 ? (
+        <ProfileMemberSince
+          profile={triptychProfile}
+          serverName={activeServerName ?? undefined}
+          activeServerUrl={activeServerUrl}
+        />
+      ) : null}
+      activity={gameActivity || nowPlaying ? (
+        <div className="space-y-2">
+          {gameActivity && <ProfileGameActivityCard title={gameActivity.title} startedAt={gameActivity.startedAt} />}
+          {nowPlaying && <ProfileNowPlayingCard track={nowPlaying} />}
+        </div>
+      ) : null}
+      notes={isOwnProfile ? null : <ProfileNotes userId={centralActionUserId} isOwnProfile={isOwnProfile} />}
+      mutualServers={inCentralContext && viewer?.accountType === 'central' && triptychProfile.accountType === 'central' && !isOwnProfile
+        ? <ProfileMutualServers centralId={triptychProfile.centralId || triptychProfile.id} />
+        : null}
+      mutualFriends={inCentralContext && viewer?.accountType === 'central' && triptychProfile.accountType === 'central' && !isOwnProfile
+        ? <ProfileMutualFriends centralId={triptychProfile.centralId || triptychProfile.id} />
+        : null}
+      roles={(
+        <ProfileRoles
+          assignedRoles={assignedRoles}
+          privateAssignedRoles={privateAssignedRoles}
+          allRoles={allRoles}
+          roleIds={roleIds}
+          isPrivateRolesContext={isPrivateRolesContext}
+          canManageRoles={!!canManageRoles}
+          onRoleIdsChange={handleSetRoles}
+          savingRoles={savingRoles}
+        />
+      )}
+      nickname={isOwnProfile ? null : <ProfileNickname userId={triptychProfile.id} inCentralContext={inCentralContext} isOwnProfile={isOwnProfile} />}
+      cards={triptychProfile.socialProfileConfig?.cards}
+      canCustomize={isOwnProfile}
+      saveBlockedReason={cardsSaveBlockedReason}
+      onSaveCards={({ cards, links, favoriteRealm }) => saveSocialConfigPatch({ cards, links, favoriteRealm })}
+      screens={triptychProfile.socialProfileConfig?.screens}
+      resolveScreenImage={(path) => resolveProfileAssetUrl(path, AUTH_BASE)}
+      onUploadScreenImage={handleUploadScreenImage}
+      onSaveScreens={(screens) => saveSocialConfigPatch({ screens })}
+      centerExtra={(
+        <>
+          {invitePanel}
+          {triptychProfile.isBot && triptychProfile.botId && !isOwnProfile && (
+            <BotProfileSettings botId={triptychProfile.botId} requestedScopes={triptychProfile.botRequestedScopes} />
+          )}
+          <ProfileSafetyReportModal open={profileReportOpen} subjectUserId={centralActionUserId || triptychProfile.id} subjectLabel={triptychProfile.displayName || triptychProfile.username} onClose={() => setProfileReportOpen(false)} />
+        </>
+      )}
+    />
+  ) : null;
+
+  const profileModalTitle = inCentralContext
+    ? 'Main Profile'
+    : activeServerName
+      ? `Server Profile - ${activeServerName}`
+      : 'Server Profile';
+
+  if (catLabProfileTriptych) {
+    return (
+      <ProfileImmersiveView
+        open={activeModal === 'profileView'}
+        onClose={handleCloseProfileModal}
+        title={profileModalTitle}
+      >
+        {!triptych && !error && <ProfileTriptychSkeleton />}
+        {error && <p className="p-24 text-center text-sm text-danger">{error}</p>}
+        {triptych}
+      </ProfileImmersiveView>
+    );
+  }
+
+  return (
+    <Modal
+      open={activeModal === 'profileView'}
+      onClose={handleCloseProfileModal}
+      title={profileModalTitle}
+      className="w-full max-w-5xl h-[min(92vh,980px)]"
+    >
+      <div className="space-y-4">
+        {loading && <p className="text-sm text-text-muted">{t('profile.loading')}</p>}
+        {error && <p className="text-sm text-danger">{error}</p>}
+        {!loading && !error && profile && (
+          <>
+            {/* Profile Header */}
+            <ProfileHeader
+              inCentralContext={inCentralContext}
+              profile={headerSummaryProfile || profile}
+              resolvedAvatar={resolvedAvatar}
+              resolvedBanner={resolvedBanner}
+              bannerFailed={bannerFailed}
+              onBannerError={handleBannerError}
+            />
+
+            {/* Action Buttons */}
+            {actionButtons}
+
+            <ProfileSafetyReportModal open={profileReportOpen} subjectUserId={centralActionUserId || profile.id} subjectLabel={profile.displayName || profile.username} onClose={() => setProfileReportOpen(false)} />
+
+            {gameActivity && (
+              <ProfileGameActivityCard
+                title={gameActivity.title}
+                startedAt={gameActivity.startedAt}
+              />
             )}
+
+            {nowPlaying && <ProfileNowPlayingCard track={nowPlaying} />}
+
+            {invitePanel}
 
             {/* Bio Section */}
             <ProfileBioEditor
@@ -886,26 +1028,6 @@ export function ProfileViewerModal() {
         )}
       </div>
 
-      <Modal
-        open={fullProfileUnavailableOpen}
-        onClose={() => setFullProfileUnavailableOpen(false)}
-        title="Full Profile Unavailable"
-        className="max-w-md"
-      >
-        <div className="space-y-4">
-          <p className="text-sm leading-6 text-text-secondary">
-            This user has not enabled or customized their Main Social Profile yet.
-          </p>
-          <div className="flex justify-end">
-            <Button
-              size="sm"
-              onClick={() => setFullProfileUnavailableOpen(false)}
-            >
-              OK
-            </Button>
-          </div>
-        </div>
-      </Modal>
     </Modal>
   );
 }

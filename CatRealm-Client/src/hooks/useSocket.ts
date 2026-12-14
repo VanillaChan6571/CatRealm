@@ -7,6 +7,7 @@ import { useMessageStore } from '../stores/messageStore';
 import { usePresenceStore } from '../stores/presenceStore';
 import { useThreadStore } from '../stores/threadStore';
 import { useWorkItemStore, type WorkKind } from '../stores/workItemStore';
+import { useTrackerBadgeStore } from '../stores/trackerBadgeStore';
 import { useUIStore } from '../stores/uiStore';
 import type { Message, MessageReaction, OnlineUser, Channel, Category, ForumPost, Thread, TrackerIssue, TrackerSettings, BoardCard, BoardList, BoardSettings, WorkItemComment, WorkItemLabel } from '../types';
 import { useChannelStore } from '../stores/channelStore';
@@ -158,6 +159,7 @@ export function useSocket() {
     if (isCentral) attachServerSocketStatusHandlers(serverUrl, socket, setServerStatus);
     socket.emit('client:foreground');
     const attachmentBatchNoticeWindow = new Map<string, number>();
+    const refreshTrackerBadges = (clear = false) => useTrackerBadgeStore.getState().refresh(serverUrl, clear);
 
     if (!existing?.connected) {
       useUIStore.getState().setConnectionStatus('reconnecting');
@@ -374,6 +376,7 @@ export function useSocket() {
       void useBotStore.getState().fetchConversations();
       // Pick up channels that got messages while we were closed or offline.
       void seedRealmReadState(serverUrl, token);
+      refreshTrackerBadges(true);
     };
 
     socket.on('connect', onConnect);
@@ -407,6 +410,7 @@ export function useSocket() {
       void refreshServerIdentity();
       tryRestoreRealtimeReconnect();
       void seedRealmReadState(serverUrl, token);
+      refreshTrackerBadges(true);
     }
 
     const onDisconnect = (reason: string) => {
@@ -624,6 +628,7 @@ export function useSocket() {
     socket.on('member:leave', fetchAllMembers);
     socket.on('permissions:changed', () => {
       logViewAsRoleDebug('socket:permissions-changed', { serverUrl });
+      refreshTrackerBadges(true);
       void refreshServerIdentity();
       fetchAllMembers();
       void useChannelStore.getState().fetchChannels();
@@ -792,6 +797,7 @@ export function useSocket() {
     socket.on('channel:list', (channels: Channel[]) => {
       if (!Array.isArray(channels)) return;
       useChannelStore.getState().applyChannelList(channels);
+      refreshTrackerBadges(true);
     });
 
     // Category list updates
@@ -909,17 +915,22 @@ export function useSocket() {
     });
 
     // Tracker issues and Board cards live sync
+    // Issue and settings changes can move a tracker's sidebar badge count.
     socket.on('tracker:issue-created', (issue: TrackerIssue) => {
       useWorkItemStore.getState().applyIssue(issue, true);
+      refreshTrackerBadges();
     });
     socket.on('tracker:issue-updated', (issue: TrackerIssue) => {
       useWorkItemStore.getState().applyIssue(issue);
+      refreshTrackerBadges();
     });
     socket.on('tracker:issue-deleted', ({ channelId, id }: { channelId: string; id: string }) => {
       useWorkItemStore.getState().removeIssue(channelId, id);
+      refreshTrackerBadges();
     });
     socket.on('tracker:settings-updated', ({ channelId, settings }: { channelId: string; settings: TrackerSettings }) => {
       useWorkItemStore.getState().setTrackerSettings(channelId, settings);
+      refreshTrackerBadges();
     });
     socket.on('tracker:watchers-updated', ({ issueId, watcher_count }: { issueId: string; watcher_count: number }) => {
       useWorkItemStore.getState().setWatcherCount(issueId, watcher_count);

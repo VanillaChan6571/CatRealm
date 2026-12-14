@@ -1,6 +1,9 @@
 import type { CSSProperties } from 'react';
 
 const injectedAnimations = new Set<string>();
+// Background-position on clipped text repaints on every animation frame.
+// Keep the flow at 16 updates/s, or 8 when Heavier animations is disabled.
+const RGB_FLOW_ANIMATION = '3s var(--catrealm-rgb-flow-timing, steps(48, end)) infinite';
 
 function hashColors(colors: string[]): string {
   let h = 0;
@@ -33,7 +36,7 @@ function injectRgbFlowAnimation(colors: string[]): string {
       background-clip: text;
       -webkit-text-fill-color: transparent;
       color: transparent;
-      animation: ${name} 3s linear infinite;
+      animation: ${name} ${RGB_FLOW_ANIMATION};
     }
   `;
   document.head.appendChild(style);
@@ -94,7 +97,7 @@ export function getRoleNameStyle(
         WebkitBackgroundClip: 'text',
         WebkitTextFillColor: 'transparent',
         color: 'transparent',
-        animation: `${animName} 3s linear infinite`,
+        animation: `${animName} ${RGB_FLOW_ANIMATION}`,
       };
     }
   }

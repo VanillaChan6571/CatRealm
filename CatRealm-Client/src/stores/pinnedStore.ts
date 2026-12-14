@@ -29,6 +29,8 @@ export type PinnedItem =
       avatar: string | null;
     };
 
+export type NonDmPinnedItem = Extract<PinnedItem, { type: 'channel' | 'group' }>;
+
 // Stable identity for dedupe, isPinned checks, and React keys.
 export function pinKey(item: PinnedItem): string {
   switch (item.type) {
@@ -43,6 +45,53 @@ export function pinKey(item: PinnedItem): string {
 
 export type DockSide = 'bottom' | 'top' | 'left' | 'right';
 
+export type DockPreferences = {
+  dockSide: DockSide;
+  locked: boolean;
+  rotated: boolean;
+};
+
+const CHANNEL_TYPES: ReadonlySet<Channel['type']> = new Set([
+  'basic', 'media', 'voice', 'announcement', 'forum', 'theater', 'rules', 'tracker', 'board',
+]);
+const DOCK_SIDES: ReadonlySet<DockSide> = new Set(['bottom', 'top', 'left', 'right']);
+
+/** Check Central or restored pin data before it reaches the taskbar. */
+export function sanitizeNonDmPins(input: unknown): NonDmPinnedItem[] {
+  if (!Array.isArray(input)) return [];
+  const pins: NonDmPinnedItem[] = [];
+  const seen = new Set<string>();
+  for (const raw of input) {
+    if (!raw || typeof raw !== 'object') continue;
+    const entry = raw as Record<string, unknown>;
+    let pin: NonDmPinnedItem;
+    if (entry.type === 'channel') {
+      const serverUrl = typeof entry.serverUrl === 'string' ? entry.serverUrl.trim() : '';
+      const channelId = typeof entry.channelId === 'string' ? entry.channelId.trim() : '';
+      if (!serverUrl || !channelId || typeof entry.name !== 'string'
+        || typeof entry.channelType !== 'string' || !CHANNEL_TYPES.has(entry.channelType as Channel['type'])) continue;
+      pin = {
+        type: 'channel', serverUrl, channelId, name: entry.name.slice(0, 128),
+        channelType: entry.channelType as Channel['type'],
+        serverIcon: typeof entry.serverIcon === 'string' ? entry.serverIcon.slice(0, 1024) : null,
+        serverName: typeof entry.serverName === 'string' ? entry.serverName.slice(0, 128) : 'Server',
+      };
+    } else if (entry.type === 'group') {
+      const groupId = typeof entry.groupId === 'string' ? entry.groupId.trim() : '';
+      if (!groupId || typeof entry.name !== 'string') continue;
+      pin = {
+        type: 'group', groupId, name: entry.name.slice(0, 128),
+        avatar: typeof entry.avatar === 'string' ? entry.avatar.slice(0, 1024) : null,
+      };
+    } else continue;
+    const key = pinKey(pin);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    pins.push(pin);
+  }
+  return pins;
+}
+
 interface PinnedState {
   pinnedItems: PinnedItem[];
   // Which window edge the taskbar is docked to. Persisted.
@@ -56,11 +105,14 @@ interface PinnedState {
   setDockSide: (side: DockSide) => void;
   toggleLocked: () => void;
   toggleRotated: () => void;
+  setDockPreferences: (preferences: DockPreferences) => void;
   addPin: (item: PinnedItem) => void;
   removePin: (key: string) => void;
   // Replace the DM-type pins with a synced set/order from Central, preserving
   // channel/group pins and their positions. Used by cross-device pin sync.
   setDmPins: (dmPins: { otherUserId: string; username: string; avatar: string | null }[]) => void;
+  // Reconcile Central channel/group pins without changing DM pins or their order.
+  setNonDmPins: (pins: NonDmPinnedItem[]) => void;
   togglePin: (item: PinnedItem) => void;
   isPinned: (key: string) => boolean;
   reorderPins: (orderedKeys: string[]) => void;
@@ -83,6 +135,11 @@ export const usePinnedStore = create<PinnedState>()(
       setDockSide: (side) => set({ dockSide: side }),
       toggleLocked: () => set((s) => ({ locked: !s.locked })),
       toggleRotated: () => set((s) => ({ rotated: !s.rotated })),
+      setDockPreferences: (preferences) => set((state) => ({
+        dockSide: DOCK_SIDES.has(preferences?.dockSide) ? preferences.dockSide : state.dockSide,
+        locked: typeof preferences?.locked === 'boolean' ? preferences.locked : state.locked,
+        rotated: typeof preferences?.rotated === 'boolean' ? preferences.rotated : state.rotated,
+      })),
       addPin: (item) =>
         set((state) => {
           const key = pinKey(item);
@@ -120,6 +177,29 @@ export const usePinnedStore = create<PinnedState>()(
           if (consumed < centralItems.length) {
             const remaining = centralItems.slice(consumed);
             if (lastDmSlot >= 0) result.splice(lastDmSlot, 0, ...remaining);
+            else result.push(...remaining);
+          }
+          return { pinnedItems: result };
+        }),
+      setNonDmPins: (incoming) =>
+        set((state) => {
+          const centralItems = sanitizeNonDmPins(incoming);
+          const result: PinnedItem[] = [];
+          let consumed = 0;
+          let lastNonDmSlot = -1;
+          for (const item of state.pinnedItems) {
+            if (item.type !== 'dm') {
+              if (consumed < centralItems.length) {
+                result.push(centralItems[consumed++]);
+                lastNonDmSlot = result.length;
+              }
+            } else {
+              result.push(item);
+            }
+          }
+          if (consumed < centralItems.length) {
+            const remaining = centralItems.slice(consumed);
+            if (lastNonDmSlot >= 0) result.splice(lastNonDmSlot, 0, ...remaining);
             else result.push(...remaining);
           }
           return { pinnedItems: result };

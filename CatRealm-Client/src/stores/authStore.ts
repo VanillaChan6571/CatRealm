@@ -8,9 +8,11 @@ import { saveSession, loadSession, clearSession, clearServers, clearCentralServe
 import { disconnectSocket } from '../lib/socket';
 import { clearAllDMStorage } from '../messaging/persistence/dmStorage';
 import { usePinnedStore } from './pinnedStore';
+import { useSidebarLayoutStore } from './sidebarLayoutStore';
 import { adoptCentralSessionDevice } from '../lib/centralDeviceCredentials';
 import { shouldDeferPassiveLocalNetworkRequest } from '../lib/localNetworkAccess';
 import { lockDMVault, forgetDMVault } from '../lib/dmKeyVault';
+import { clearLegacyPlaintextDMSecrets } from '../lib/legacyDMSecretStorage';
 
 // Callback for resetting serverStore on logout (set by serverStore to avoid circular dep)
 let onLogoutCallback: ((keepServers: boolean) => void) | null = null;
@@ -48,7 +50,7 @@ interface AuthState {
   deferredLocalServerUrl: string | null;
 
   setServerUrl: (url: string) => Promise<void>;
-  localLogin: (username: string, credential: string, method?: 'password' | 'totp') => Promise<void>;
+  localLogin: (username: string, credential: string, method?: 'password' | 'totp', accountChoice?: 'central_fallback') => Promise<void>;
   localRegister: (username: string, password: string) => Promise<void>;
   localTotpStart: (username: string) => Promise<{ enrollmentId: string; qrCode: string; manualCode: string } | null>;
   localTotpConfirm: (enrollmentId: string, code: string) => Promise<{ token: string; user: User; recoveryCodes: string[] } | null>;
@@ -172,18 +174,25 @@ export const useAuthStore = create<AuthState>((set, get) => ({
     }
   },
 
-  localLogin: async (username, credential, method = 'password') => {
+  localLogin: async (username, credential, method = 'password', accountChoice) => {
     const { serverUrl } = get();
     set({ loading: true, error: null });
     try {
       const res = await axios.post(`${serverUrl}/api/auth/login`, {
         username, method, ...(method === 'totp' ? { code: credential } : { password: credential }),
+        ...(accountChoice === 'central_fallback' ? { accountChoice } : {}),
       });
       const { token, user } = res.data;
       set({ token, user, isAuthenticated: true, loading: false });
       saveSession(token, serverUrl!, user, null, true);
     } catch (err: unknown) {
-      const msg = axios.isAxiosError(err) ? err.response?.data?.error : 'Login failed';
+      const data = axios.isAxiosError(err) ? err.response?.data : null;
+      const aliases = data?.code === 'LOCAL_USERNAME_RENAMED' && Array.isArray(data?.aliases)
+        ? data.aliases.filter((alias: unknown): alias is string => typeof alias === 'string' && alias.length > 0)
+        : [];
+      const msg = aliases.length
+        ? `${data?.error || 'Local username changed.'} Sign in as ${aliases.join(' or ')}.`
+        : (data?.error || 'Login failed');
       set({ loading: false, error: msg || 'Login failed' });
     }
   },
@@ -312,9 +321,12 @@ export const useAuthStore = create<AuthState>((set, get) => ({
     onLogoutNotesCallback?.();
     disconnectSocket();
     clearSession(current.token);
+    clearLegacyPlaintextDMSecrets();
     lockDMVault();
     if (current.user) void clearAllDMStorage(current.user.id);
-    usePinnedStore.getState().clearPins(); // Pins are per-device; don't leak across accounts
+    usePinnedStore.getState().clearPins();
+    usePinnedStore.getState().setDockPreferences({ dockSide: 'bottom', locked: false, rotated: false });
+    useSidebarLayoutStore.getState().clearLayout();
     set({
       serverUrl: null,
       serverInfo: null,
@@ -430,17 +442,15 @@ export const useAuthStore = create<AuthState>((set, get) => ({
     set({ loading: true, error: null });
     try {
       const api = createApi();
+      const claimServerUrl = api.defaults.baseURL || get().serverUrl;
       const res = await api.post('/api/auth/claim-admin', { token: adminToken });
-      const { token: newToken, user } = res.data;
+      const { token: newToken, user: claimedUser } = res.data;
       const state = get();
       if (state.user?.accountType === 'central') {
-        const activeUrl = state.serverUrl;
-        if (activeUrl && updateServerTokenCallback) {
-          updateServerTokenCallback(activeUrl, newToken);
-        }
-        set({ user, loading: false });
-        saveSession(state.token!, null, user, state.syncKey);
+        get().applyServerAuthRefresh({ serverUrl: claimServerUrl, token: newToken, user: claimedUser });
+        set({ loading: false });
       } else {
+        const user = { ...state.user, ...claimedUser } as User;
         set({ token: newToken, user, loading: false });
         const { serverUrl } = get();
         if (loadSession()?.token === state.token) saveSession(newToken, serverUrl!, user, null, true);
@@ -570,10 +580,13 @@ export const useAuthStore = create<AuthState>((set, get) => ({
     onLogoutNotesCallback?.();
     disconnectSocket();
     clearSession(oldToken);
+    clearLegacyPlaintextDMSecrets();
     lockDMVault();
-    // Only an explicit revocation erases DM keys; plaintext messages always go.
+    // Only an explicit revocation erases the encrypted DM vault; plaintext messages always go.
     // A burst of rejected requests can call this again after the user is gone.
-    if (revoked && user?.accountType === 'central' && typeof oldDeviceId === 'string') void forgetDMVault(user.id, oldDeviceId).catch(() => {});
+    if (revoked && user?.accountType === 'central' && typeof oldDeviceId === 'string') {
+      void forgetDMVault(user.id, oldDeviceId).catch(() => {});
+    }
     if (user) void clearAllDMStorage(user.id);
     set({
       serverUrl: null,

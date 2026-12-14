@@ -11,6 +11,23 @@ import type { Message, Reaction } from '@/types';
 import { createApi } from '@/lib/api';
 import { debugLog } from '@/lib/debugLog';
 import { getSocket } from '@/lib/socket';
+import { useServerStore } from '@/stores/serverStore';
+import { useAuthStore } from '@/stores/authStore';
+import { captureAccountSession } from '@/lib/accountSession';
+
+function messageRealmSocket(requestedUrl?: string) {
+  const auth = useAuthStore.getState();
+  if (auth.user?.accountType === 'central') {
+    const state = useServerStore.getState();
+    const id = state.activeServerId;
+    if (!id || state.realmChannelSyncPending === id || state.realmChannelSyncFailed === id) return null;
+    const server = state.byId(id);
+    if (!server || (requestedUrl && server.url !== requestedUrl)) return null;
+    return getSocket(server.url);
+  }
+  if (!auth.serverUrl || (requestedUrl && requestedUrl !== auth.serverUrl)) return null;
+  return getSocket(auth.serverUrl);
+}
 
 type OutgoingAttachment = {
   url: string;
@@ -38,9 +55,9 @@ export interface MessageState {
   setLoading: (channelId: string, value: boolean) => void;
   setTypingUsers: (channelId: string, users: string[]) => void;
   fetchMessages: (channelId: string, before?: string, serverAuth?: { serverUrl: string; token?: string }) => Promise<void>;
-  sendMessage: (channelId: string, content: string, attachments?: OutgoingAttachment[], voiceExpiresAt?: number | null) => void;
-  requestEdit: (messageId: string, content: string) => void;
-  requestDelete: (messageId: string, channelId?: string) => void;
+  sendMessage: (channelId: string, content: string, attachments?: OutgoingAttachment[], voiceExpiresAt?: number | null, serverUrl?: string) => void;
+  requestEdit: (messageId: string, content: string, serverUrl?: string) => void;
+  requestDelete: (messageId: string, channelId?: string, serverUrl?: string) => void;
   applyReactionUpdate: (channelId: string, messageId: string, reactions: Reaction[], selfUserId?: string) => void;
   applySafetyArtifactUpdate: (channelId: string, messageId: string, artifactKey: string, state: 'quarantined' | 'removed' | 'cleared') => void;
   reset: (channelId?: string) => void;
@@ -104,6 +121,19 @@ export const useMessageStore = create<MessageState>((set, get) => ({
     set((s) => ({ typingByChannel: { ...s.typingByChannel, [channelId]: users } })),
 
   fetchMessages: async (channelId, before, serverAuth) => {
+    const session = captureAccountSession();
+    const isCurrentRequest = () => {
+      if (!session.isSameSession()) return false;
+      const auth = useAuthStore.getState();
+      if (auth.user?.accountType !== 'central') return !serverAuth || serverAuth.serverUrl === auth.serverUrl;
+      const servers = useServerStore.getState();
+      const activeId = servers.activeServerId;
+      const active = activeId ? servers.byId(activeId) : null;
+      return !!activeId && !!active && !!serverAuth?.token
+        && active.url === serverAuth.serverUrl && active.token === serverAuth.token
+        && servers.realmChannelSyncPending !== activeId && servers.realmChannelSyncFailed !== activeId;
+    };
+    if (!isCurrentRequest()) return;
     if (get().loading[channelId]) return;
     if (before && get().hasMore[channelId] === false) return;
     set((s) => ({
@@ -116,11 +146,13 @@ export const useMessageStore = create<MessageState>((set, get) => ({
       const params: Record<string, unknown> = { limit };
       if (before) params.before = before;
       const res = await createApi(serverAuth?.serverUrl, serverAuth?.token).get<Message[]>('/api/messages/' + channelId, { params });
+      if (!isCurrentRequest()) return;
       get().prependMessages(channelId, res.data);
       set((s) => ({
         hasMore: { ...s.hasMore, [channelId]: res.data.length >= limit },
       }));
     } catch (err: unknown) {
+      if (!isCurrentRequest()) return;
       // Messages won't load; user can scroll to retry. Log enough to tell a
       // transport failure (no status) from an auth/route failure (4xx).
       const status = err && typeof err === 'object' && 'response' in err
@@ -137,14 +169,16 @@ export const useMessageStore = create<MessageState>((set, get) => ({
         message: err instanceof Error ? err.message : String(err),
       });
     } finally {
-      set((s) => ({
-        loading: { ...s.loading, [channelId]: false },
-        loadingOlder: before ? { ...s.loadingOlder, [channelId]: false } : s.loadingOlder,
-      }));
+      if (isCurrentRequest()) {
+        set((s) => ({
+          loading: { ...s.loading, [channelId]: false },
+          loadingOlder: before ? { ...s.loadingOlder, [channelId]: false } : s.loadingOlder,
+        }));
+      }
     }
   },
 
-  sendMessage: (channelId, content, attachments = [], voiceExpiresAt = null) => {
+  sendMessage: (channelId, content, attachments = [], voiceExpiresAt = null, serverUrl) => {
     const bodyAttachments = attachments.map((attachment) => ({
       url: attachment.url,
       mime: attachment.mime,
@@ -152,15 +186,15 @@ export const useMessageStore = create<MessageState>((set, get) => ({
       ...(attachment.thumbnailUrl ? { thumbnailUrl: attachment.thumbnailUrl } : {}),
     }));
     const nsfwTags = attachments.some((attachment) => attachment.isNsfw) ? ['nsfw'] : [];
-    getSocket()?.emit('message:send', { channelId, content, attachments: bodyAttachments, nsfwTags, voice_expires_at: voiceExpiresAt });
+    messageRealmSocket(serverUrl)?.emit('message:send', { channelId, content, attachments: bodyAttachments, nsfwTags, voice_expires_at: voiceExpiresAt });
   },
 
-  requestEdit: (messageId, content) => {
-    getSocket()?.emit('message:edit', { messageId, content });
+  requestEdit: (messageId, content, serverUrl) => {
+    messageRealmSocket(serverUrl)?.emit('message:edit', { messageId, content });
   },
 
-  requestDelete: (messageId, channelId) => {
-    getSocket()?.emit('message:delete', channelId ? { messageId, channelId } : { messageId });
+  requestDelete: (messageId, channelId, serverUrl) => {
+    messageRealmSocket(serverUrl)?.emit('message:delete', channelId ? { messageId, channelId } : { messageId });
   },
 
   applyReactionUpdate: (channelId, messageId, reactions, selfUserId) =>

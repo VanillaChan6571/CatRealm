@@ -1,9 +1,11 @@
 import { Platform } from 'react-native';
 import { getRandomBytes, randomUUID } from 'expo-crypto';
 import { x25519 } from '@noble/curves/ed25519.js';
+import { ml_kem1024 } from '@noble/post-quantum/ml-kem.js';
 import { createAuthenticatedApi } from '@/lib/api';
 import {
   accountDeviceDmPrivateKeyKey,
+  accountDeviceDmPqSeedKey,
   accountDeviceIdKey,
   accountDeviceNotificationPrivateKeyKey,
   secureStorage,
@@ -73,7 +75,10 @@ async function resolveLegacyDeviceOwnerId(currentId: string): Promise<string | n
   const existing = await secureStorage.get(StorageKeys.deviceIdentityOwner);
   if (existing) {
     const legacyId = await secureStorage.get(StorageKeys.deviceIdentityLegacyDeviceId);
-    if (!legacyId) {
+    // Once an account has a scoped ID, the global ID may have been mirrored
+    // from a replacement device. Do not relabel its older global keys as that
+    // replacement's identity.
+    if (!legacyId && !(await secureStorage.get(accountDeviceIdKey(existing)))) {
       const currentLegacyId = await secureStorage.get(StorageKeys.deviceId)
         ?? await sharedNotificationPreviewStorage.get(StorageKeys.deviceId);
       if (currentLegacyId) await secureStorage.set(StorageKeys.deviceIdentityLegacyDeviceId, currentLegacyId);
@@ -84,8 +89,11 @@ async function resolveLegacyDeviceOwnerId(currentId: string): Promise<string | n
   const accounts = useSavedAccountsStore.getState().accounts;
   const firstSavedAccountId = accounts[0]?.id;
   const ownerId = firstSavedAccountId ?? currentId;
-  const legacyId = await secureStorage.get(StorageKeys.deviceId)
-    ?? await sharedNotificationPreviewStorage.get(StorageKeys.deviceId);
+  const hasScopedId = await secureStorage.get(accountDeviceIdKey(ownerId));
+  const legacyId = hasScopedId ? null : (
+    await secureStorage.get(StorageKeys.deviceId)
+      ?? await sharedNotificationPreviewStorage.get(StorageKeys.deviceId)
+  );
   if (legacyId) await secureStorage.set(StorageKeys.deviceIdentityLegacyDeviceId, legacyId);
   await secureStorage.set(StorageKeys.deviceIdentityOwner, ownerId);
   return ownerId;
@@ -94,7 +102,11 @@ async function resolveLegacyDeviceOwnerId(currentId: string): Promise<string | n
 async function currentAccountCanUseLegacyDeviceIdentity(): Promise<boolean> {
   const userId = currentUserId();
   if (!userId) return true;
-  return (await resolveLegacyDeviceOwnerId(userId)) === userId;
+  if ((await resolveLegacyDeviceOwnerId(userId)) !== userId) return false;
+  const scopedId = await secureStorage.get(accountDeviceIdKey(userId));
+  if (!scopedId) return true;
+  const legacyId = await secureStorage.get(StorageKeys.deviceIdentityLegacyDeviceId);
+  return !!legacyId && scopedId === legacyId;
 }
 
 async function mirrorActiveDeviceIdentity(deviceId?: string, notificationPrivateKey?: Uint8Array): Promise<void> {
@@ -127,13 +139,16 @@ async function getOrCreatePrivateKey(storageKey: string, legacyStorageKey?: stri
 async function rotateCurrentAccountDeviceIdentity(): Promise<string> {
   const userId = currentUserId();
   if (!userId) return randomUUID();
+  await pqSeedPromises.get(userId);
   await clearConversationSecretsForAccount(userId);
   const deviceId = randomUUID();
   const dmPrivateKey = getRandomBytes(32);
+  const dmPqSeed = getRandomBytes(64);
   const notificationPrivateKey = getRandomBytes(32);
   await Promise.all([
     secureStorage.set(accountDeviceIdKey(userId), deviceId),
     secureStorage.set(accountDeviceDmPrivateKeyKey(userId), bytesToBase64(dmPrivateKey)),
+    secureStorage.set(accountDeviceDmPqSeedKey(userId), bytesToBase64(dmPqSeed)),
     secureStorage.set(accountDeviceNotificationPrivateKeyKey(userId), bytesToBase64(notificationPrivateKey)),
     secureStorage.set(StorageKeys.deviceDmPrivateKey, bytesToBase64(dmPrivateKey)),
   ]);
@@ -162,6 +177,29 @@ async function getOrCreateDmPrivateKey(): Promise<Uint8Array> {
   return getOrCreateDevicePrivateKey(scopedDmPrivateKeyKey(), StorageKeys.deviceDmPrivateKey);
 }
 
+const pqSeedPromises = new Map<string, Promise<Uint8Array>>();
+async function getOrCreateDmPqSeed(): Promise<Uint8Array> {
+  const userId = currentUserId();
+  if (!userId) throw new Error('No active account for DM post-quantum key');
+  const pending = pqSeedPromises.get(userId);
+  if (pending) return pending;
+  const task = (async () => {
+  const storageKey = accountDeviceDmPqSeedKey(userId);
+  const existing = await secureStorage.get(storageKey);
+  if (existing) {
+    const seed = base64ToBytes(existing);
+    if (seed.length !== 64) throw new Error('Invalid stored DM post-quantum key seed');
+    return seed;
+  }
+  const seed = getRandomBytes(64);
+  await secureStorage.set(storageKey, bytesToBase64(seed));
+  return seed;
+  })();
+  pqSeedPromises.set(userId, task);
+  try { return await task; }
+  finally { pqSeedPromises.delete(userId); }
+}
+
 async function postDeviceRegistration(expectedUserId: string, expectedToken: string | null): Promise<string> {
   const isCurrentSession = () => {
     const current = useAuthStore.getState();
@@ -169,8 +207,9 @@ async function postDeviceRegistration(expectedUserId: string, expectedToken: str
   };
   const deviceId = await getLocalDeviceId();
   if (!isCurrentSession()) throw new Error('Account changed during device registration');
-  const [dmPrivateKey, notificationPrivateKey] = await Promise.all([
+  const [dmPrivateKey, dmPqSeed, notificationPrivateKey] = await Promise.all([
     getOrCreateDmPrivateKey(),
+    getOrCreateDmPqSeed(),
     getOrCreateNotificationPrivateKey(),
   ]);
   if (!isCurrentSession()) throw new Error('Account changed during device registration');
@@ -179,6 +218,7 @@ async function postDeviceRegistration(expectedUserId: string, expectedToken: str
     deviceName: Platform.OS === 'ios' ? 'iPhone / iPad' : 'Android device',
     platform: Platform.OS === 'ios' ? 'ios' : 'android',
     dmPublicKey: bytesToBase64(x25519.getPublicKey(dmPrivateKey)),
+    dmPqPublicKey: bytesToBase64(ml_kem1024.keygen(dmPqSeed).publicKey),
     notificationPublicKey: bytesToBase64(x25519.getPublicKey(notificationPrivateKey)),
     dmAttachmentE2eeV1: true,
   });
@@ -241,14 +281,14 @@ export async function getLocalDeviceId(): Promise<string> {
 // counts against the (small) profile/devices rate bucket — and key-recovery
 // paths call this once per conversation. Deduplicate concurrent calls and
 // skip entirely while a recent registration is still fresh.
-const registrationPromises = new Map<string, Promise<string>>();
+const registrationPromises = new Map<string, { promise: Promise<string>; force: boolean }>();
 let registeredAt = 0;
 let registeredForUser: string | null = null;
 let registeredForToken: string | null = null;
 let registeredDeviceId: string | null = null;
 const REGISTRATION_TTL_MS = 5 * 60 * 1000;
 
-export async function registerCurrentDevice(): Promise<string> {
+export async function registerCurrentDevice({ force = false }: { force?: boolean } = {}): Promise<string> {
   const auth = useAuthStore.getState();
   const userId = auth.user?.id ?? null;
   if (!userId) throw new Error('No active account for device registration');
@@ -260,16 +300,24 @@ export async function registerCurrentDevice(): Promise<string> {
   };
   const pending = registrationPromises.get(sessionKey);
   if (pending) {
-    const pendingId = await pending;
+    if (force && !pending.force) {
+      // A normal registration might have started before the account-security
+      // proof and failed (or returned from the TTL cache). The explicit retry
+      // must still make a fresh POST after that request settles.
+      try { await pending.promise; } catch { /* Retry below with the fresh factor. */ }
+      if (!isCurrentSession()) throw new Error('Account changed during device registration');
+      return registerCurrentDevice({ force: true });
+    }
+    const pendingId = await pending.promise;
     if (!isCurrentSession()) throw new Error('Account changed during device registration');
     if (pendingId === await getLocalDeviceId()) return pendingId;
-    return registerCurrentDevice();
+    return registerCurrentDevice({ force });
   }
   const task = (async () => {
     try {
       const currentDeviceId = await getLocalDeviceId();
       if (!isCurrentSession()) throw new Error('Account changed during device registration');
-      if (registeredForUser === userId && registeredForToken === token
+      if (!force && registeredForUser === userId && registeredForToken === token
         && registeredDeviceId === currentDeviceId && Date.now() - registeredAt < REGISTRATION_TTL_MS) {
         return currentDeviceId;
       }
@@ -296,7 +344,7 @@ export async function registerCurrentDevice(): Promise<string> {
       registrationPromises.delete(sessionKey);
     }
   })();
-  registrationPromises.set(sessionKey, task);
+  registrationPromises.set(sessionKey, { promise: task, force });
   return task;
 }
 
@@ -304,6 +352,10 @@ export async function getLocalDmPrivateKey(): Promise<Uint8Array> {
   return currentUserId()
     ? getOrCreateDmPrivateKey()
     : getOrCreateUnscopedPrivateKey(StorageKeys.deviceDmPrivateKey);
+}
+
+export async function getLocalDmPqSeed(): Promise<Uint8Array> {
+  return getOrCreateDmPqSeed();
 }
 
 export async function getLocalNotificationPrivateKey(): Promise<Uint8Array> {

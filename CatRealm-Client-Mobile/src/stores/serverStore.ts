@@ -16,7 +16,9 @@ import { readServerList, syncGuardedServerList, type RemoteList } from '@/lib/gu
 import type { SyncedServerEntry, SyncedServerFolder, ServerLayoutItem } from '@/utils/serverSyncCrypto';
 import { debugLog } from '@/lib/debugLog';
 import { captureAccountSession } from '@/lib/accountSession';
+import { verifyRealmNsfwPrefsFromCentral } from '@/lib/realmContentPrefs';
 import { selectMobileRealmView } from '@/lib/realmPlatformView';
+import { validateAccountClaimAssertion } from '@/lib/accountClaimAssertion';
 
 export type ServerFolder = SyncedServerFolder;
 export type { ServerLayoutItem };
@@ -169,6 +171,8 @@ const SERVER_SYNC_DEBOUNCE_MS = 2000;
 let pendingServerSync: { servers: SyncedServerEntry[]; layout: ServerLayoutItem[]; folders: ServerFolder[] } | null = null;
 let serverSyncTimer: ReturnType<typeof setTimeout> | null = null;
 let serverSyncQueue = Promise.resolve();
+let activeServerSelectionSeq = 0;
+let activeServerPersistQueue: Promise<void> = Promise.resolve();
 
 function scheduleServersSync(
   servers: SyncedServerEntry[],
@@ -186,15 +190,19 @@ function scheduleServersSync(
   }, SERVER_SYNC_DEBOUNCE_MS);
 }
 
-async function getRealmAssertion(serverUrl: string): Promise<string> {
+export async function getRealmAssertion(serverUrl: string, purpose?: 'account_claim'): Promise<string> {
   const url = new URL(serverUrl);
   if (url.protocol !== 'https:' || url.username || url.password || url.pathname !== '/' || url.search || url.hash) {
     throw new Error('Central accounts require a realm with a public HTTPS address.');
   }
-  const response = await createAuthenticatedApi().post('/api/login/realm-assertion', { serverUrl: url.origin });
+  const response = await createAuthenticatedApi().post('/api/login/realm-assertion', {
+    serverUrl: url.origin,
+    ...(purpose ? { purpose } : {}),
+  });
   if (typeof response.data?.token !== 'string' || response.data.audience !== url.origin) {
     throw new Error('Invalid realm authorization response.');
   }
+  if (purpose === 'account_claim') validateAccountClaimAssertion(response.data.token, url.origin);
   return response.data.token;
 }
 
@@ -202,6 +210,7 @@ export function cancelPendingServerSync() {
   if (serverSyncTimer) clearTimeout(serverSyncTimer);
   serverSyncTimer = null;
   pendingServerSync = null;
+  activeServerSelectionSeq += 1;
 }
 
 async function persistLayoutLocally(layout: ServerLayoutItem[], folders: ServerFolder[]) {
@@ -228,6 +237,10 @@ export interface ServerState {
   serverSyncStatus: ServerSyncStatus;
   serverSyncMessage: string | null;
   activeServerId: string | null;
+  /** Hold the Realm socket until its channel visibility has been checked. */
+  realmChannelSyncPending: string | null;
+  /** A failed check keeps this Realm's channels and socket unavailable until retry. */
+  realmChannelSyncFailed: string | null;
   channels: Record<string, Channel[]>; // keyed by serverId
   categories: Record<string, Category[]>;
   roles: Record<string, Role[]>;
@@ -272,6 +285,8 @@ export const useServerStore = create<ServerState>((set, get) => ({
   serverSyncStatus: 'idle',
   serverSyncMessage: null,
   activeServerId: null,
+  realmChannelSyncPending: null,
+  realmChannelSyncFailed: null,
   channels: {},
   categories: {},
   roles: {},
@@ -293,16 +308,38 @@ export const useServerStore = create<ServerState>((set, get) => ({
   },
   setActiveServer: async (id) => {
     debugLog('serverStore', 'setActiveServer', { next: id, prev: get().activeServerId });
-    // Switch first and persist after: the UI (e.g. the drawer handoff) renders
-    // the new realm at once instead of waiting on a storage round trip.
-    set({ activeServerId: id });
-    const userId = useAuthStore.getState().user?.id;
-    if (userId) {
+    const selection = ++activeServerSelectionSeq;
+    const shouldSync = !!id && useAuthStore.getState().user?.accountType === 'central';
+    const session = shouldSync ? captureAccountSession() : null;
+    // Switch the UI now, but hold its socket and clear any old filtered list
+    // until the Realm has been checked and its current channels fetched.
+    set((state) => ({
+      activeServerId: id,
+      realmChannelSyncPending: shouldSync ? id : null,
+      realmChannelSyncFailed: null,
+      channels: shouldSync && id ? { ...state.channels, [id]: [] } : state.channels,
+    }));
+    const syncResult = shouldSync && id
+      ? await syncActiveRealmNsfwPrefs(id, get, () => selection === activeServerSelectionSeq)
+      : { verified: true, channels: undefined };
+    if (selection !== activeServerSelectionSeq || get().activeServerId !== id
+      || (session && !session.isSameSession())) return;
+    set({ realmChannelSyncPending: null, realmChannelSyncFailed: syncResult.verified ? null : id });
+    if (syncResult.verified && id && syncResult.channels) get().setChannels(id, syncResult.channels);
+    const persist = async () => {
+      if (selection !== activeServerSelectionSeq) return;
+      const userId = useAuthStore.getState().user?.id;
+      if (!userId) return;
       if (id) await AsyncStorage.setItem(activeServerStorageKey(userId), id);
       else await AsyncStorage.removeItem(activeServerStorageKey(userId));
-    }
+    };
+    const write = activeServerPersistQueue.then(persist, persist);
+    activeServerPersistQueue = write.catch(() => {});
+    await write;
   },
   setChannels: (serverId, list) => {
+    if (useAuthStore.getState().user?.accountType === 'central'
+      && (get().realmChannelSyncPending === serverId || get().realmChannelSyncFailed === serverId)) return;
     debugLog('serverStore', 'setChannels', {
       serverId,
       count: list.length,
@@ -346,11 +383,15 @@ export const useServerStore = create<ServerState>((set, get) => ({
         if (Array.isArray(parsed)) servers = parsed.filter((entry) => typeof entry.id === 'string' && typeof entry.url === 'string');
       } catch { /* Ignore a corrupt display cache. */ }
       if (useAuthStore.getState().user?.id !== userId) return;
-      set({ activeServerId: raw || null, serverLayout, serverFolders, servers,
+      ++activeServerSelectionSeq;
+      set({ activeServerId: raw || null,
+        realmChannelSyncPending: useAuthStore.getState().user?.accountType === 'central' ? raw || null : null,
+        realmChannelSyncFailed: null,
+        serverLayout, serverFolders, servers,
         serverSyncStatus: servers.length ? 'ready' : 'idle' });
     } catch {
       debugLog('serverStore', 'hydrate:activeServer:error', { userId });
-      set({ activeServerId: null });
+      set({ activeServerId: null, realmChannelSyncPending: null, realmChannelSyncFailed: null });
     }
   },
 
@@ -425,11 +466,9 @@ export const useServerStore = create<ServerState>((set, get) => ({
       });
       void cacheServers(authState.user.id, servers).catch(() => {});
       void persistLayoutLocally(serverLayout, serverFolders);
-      if (activeServerStillExists && activeServerId !== storedActiveServerId) {
-        void get().setActiveServer(activeServerId);
-      } else if (!activeServerStillExists) {
-        void get().setActiveServer(servers[0]?.id ?? null);
-      }
+      // Recheck even when the saved active Realm is unchanged. A different
+      // device may have changed its Realm-side NSFW preference while we were away.
+      await get().setActiveServer(activeServerStillExists ? activeServerId : (servers[0]?.id ?? null));
       servers.forEach((server) => void get().verifyRealmTrust(server.id));
     } catch (error) {
       if (!authState.isCurrent()) return;
@@ -501,12 +540,12 @@ export const useServerStore = create<ServerState>((set, get) => ({
       }
       throw new Error('That address did not answer like a CatRealm server.');
     }
-    if (!auth.isCurrent()) throw new Error('Your account changed while joining. Try again.');
+    if (!auth.isSameSession()) throw new Error('Your account changed while joining. Try again.');
 
     let serverToken: string;
     try {
       const assertion = await getRealmAssertion(serverUrl);
-      if (!auth.isCurrent()) throw new Error('Your account changed while joining. Try again.');
+      if (!auth.isSameSession()) throw new Error('Your account changed while joining. Try again.');
       const res = await axios.post(`${serverUrl}/api/auth/central`, {
         token: assertion,
         inviteCode: options.inviteCode || undefined,
@@ -526,7 +565,11 @@ export const useServerStore = create<ServerState>((set, get) => ({
       }
       throw error instanceof Error ? error : new Error('Failed to join this server.');
     }
-    if (!auth.isCurrent()) throw new Error('Your account changed while joining. Try again.');
+    if (!auth.isSameSession()) throw new Error('Your account changed while joining. Try again.');
+
+    // Realm filters NSFW channels using its own preference row. Copy Central's
+    // current settings before the join flow opens the first channel list.
+    await syncCentralContentSocialPrefsToServer(serverUrl, serverToken, auth.isSameSession);
 
     const entry: SyncedServerEntry = {
       url: serverUrl,
@@ -839,6 +882,68 @@ export function normalizeServerUrl(input: string): string {
 
 function isRemovedFromServerMessage(message: unknown): boolean {
   return typeof message === 'string' && /removed from (this )?server/i.test(message);
+}
+
+/**
+ * A Realm joined earlier, or from another device, can hold an old NSFW
+ * setting and hide channels the user allowed. Bring it in line with Central
+ * when it is opened, then reload its channel list. Even when preferences
+ * already match, a cached list can still reflect an earlier filtered view.
+ */
+async function syncActiveRealmNsfwPrefs(
+  serverId: string,
+  get: () => ServerState,
+  isLatestSelection: () => boolean,
+): Promise<{ verified: boolean; channels?: Channel[] }> {
+  const server = get().byId(serverId);
+  if (!server?.token) return { verified: false };
+  const session = captureAccountSession();
+  const verified = await verifyRealmNsfwPrefsFromCentral(server.url, server.token);
+  if (verified === null) return { verified: false };
+  if (!session.isSameSession() || !isLatestSelection() || get().activeServerId !== serverId) return { verified: false };
+  try {
+    const res = await axios.get<Channel[]>(`${server.url.replace(/\/$/, '')}/api/channels`, {
+      headers: { Authorization: `Bearer ${server.token}`, 'X-CatRealm-Client': 'mobile' },
+      timeout: 10_000,
+    });
+    if (session.isSameSession() && isLatestSelection() && get().activeServerId === serverId
+      && get().byId(serverId)?.token === server.token) return { verified: true, channels: res.data ?? [] };
+  } catch {
+    // The Realm also pushes a current list when the socket connects.
+  }
+  return { verified: true };
+}
+
+async function syncCentralContentSocialPrefsToServer(
+  serverUrl: string,
+  serverToken: string,
+  isCurrent: () => boolean,
+): Promise<void> {
+  let preferences: Record<string, unknown> & { allowNsfw?: boolean };
+  try {
+    const res = await createAuthenticatedApi()
+      .get<Record<string, unknown> & { allowNsfw?: boolean }>('/api/profile/content-social-preferences');
+    preferences = res.data;
+    if (!isCurrent()) throw new Error('Your account changed while joining. Try again.');
+    if (!preferences || typeof preferences.allowNsfw !== 'boolean') {
+      throw new Error('Central returned invalid Content & Social preferences.');
+    }
+  } catch (error) {
+    if (error instanceof Error && error.message === 'Your account changed while joining. Try again.') throw error;
+    const status = axios.isAxiosError(error) && error.response?.status ? ` (HTTP ${error.response.status})` : '';
+    throw new Error(`Could not load Content & Social preferences from Central${status}. Try joining again.`);
+  }
+  try {
+    await axios.put(`${serverUrl}/api/profile/content-social-preferences`, preferences, {
+      headers: { Authorization: `Bearer ${serverToken}`, 'X-CatRealm-Client': 'mobile' },
+      timeout: 10_000,
+    });
+    if (!isCurrent()) throw new Error('Your account changed while joining. Try again.');
+  } catch (error) {
+    if (error instanceof Error && error.message === 'Your account changed while joining. Try again.') throw error;
+    const status = axios.isAxiosError(error) && error.response?.status ? ` (HTTP ${error.response.status})` : '';
+    throw new Error(`Could not save Content & Social preferences to this Realm${status}. Try joining again.`);
+  }
 }
 
 /** Best-effort: give a newly joined realm the Central avatar/banner (desktop parity). */

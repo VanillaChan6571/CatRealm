@@ -2,6 +2,7 @@ import { useEffect, useMemo, useState } from 'react';
 import { ShieldCheck } from 'lucide-react';
 import { createApi } from '../../lib/api';
 import { useAuthStore } from '../../stores/authStore';
+import { useServerStore } from '../../stores/serverStore';
 import { MessageFormatter } from '../chat/MessageFormatter';
 
 interface WelcomeRule {
@@ -27,28 +28,33 @@ function resolveAssetUrl(value: string | null | undefined, serverUrl: string) {
 export function ServerRulesChannel() {
   const serverInfo = useAuthStore((s) => s.serverInfo);
   const authServerUrl = useAuthStore((s) => s.serverUrl) || '';
-  const [settings, setSettings] = useState<WelcomeSettings | null>(null);
-  const [loading, setLoading] = useState(true);
-  const [error, setError] = useState<string | null>(null);
+  // createApi() talks to the active realm (Central accounts) or the auth realm.
+  const activeServerUrl = useServerStore((s) => s.activeServerUrl);
+  const realmKey = activeServerUrl || authServerUrl;
+  // Each result remembers which realm it came from, so another realm's rules
+  // are never shown while this one's are loading.
+  const [result, setResult] = useState<{ realmKey: string; settings: WelcomeSettings | null; error: string | null } | null>(null);
+  const current = result?.realmKey === realmKey ? result : null;
+  const settings = current?.settings ?? null;
+  const error = current?.error ?? null;
+  const loading = !current;
 
+  // Reload on every realm switch: this view stays mounted when you move from
+  // one realm's Realm Rules to another's, and only the header name followed.
   useEffect(() => {
     let cancelled = false;
     const api = createApi();
     api.get<WelcomeSettings>('/api/welcome/settings')
       .then((res) => {
-        if (cancelled) return;
-        setSettings(res.data);
-        setLoading(false);
+        if (!cancelled) setResult({ realmKey, settings: res.data, error: null });
       })
       .catch(() => {
-        if (cancelled) return;
-        setError('Failed to load server rules.');
-        setLoading(false);
+        if (!cancelled) setResult({ realmKey, settings: null, error: 'Failed to load server rules.' });
       });
     return () => {
       cancelled = true;
     };
-  }, []);
+  }, [realmKey]);
 
   const serverUrl = createApi().defaults.baseURL || authServerUrl;
   const backgroundUrl = resolveAssetUrl(settings?.bg, serverUrl);

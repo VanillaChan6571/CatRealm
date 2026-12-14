@@ -79,6 +79,8 @@ export function formatSystemMessageText(input: {
       return `${actor} declined a retention change request`;
     case 'dm_e2ee_upgraded':
       return 'This DM began using V2 end-to-end encryption.';
+    case 'dm_e2ee_v3_upgraded':
+      return 'This DM began using V3 hybrid X25519 + ML-KEM-1024 encryption. Earlier V2 messages remain available.';
     case 'dm_v1_history_deleted': {
       const count = asNumber(data?.deletedCount);
       return count !== null

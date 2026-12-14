@@ -9,6 +9,10 @@ import { createApi } from '@/lib/api';
 interface Props {
   visible: boolean;
   onClose: () => void;
+  /** The Realm to create the invite on; defaults to the active Realm. */
+  serverUrl?: string;
+  token?: string;
+  onCreated?: () => void;
 }
 
 interface InviteResult {
@@ -17,7 +21,7 @@ interface InviteResult {
   directUrl?: string | null;
 }
 
-export function CreateInviteModal({ visible, onClose }: Props) {
+export function CreateInviteModal({ visible, onClose, serverUrl, token, onCreated }: Props) {
   const theme = useTheme();
   const { t } = useTranslation();
   const [loading, setLoading] = useState(false);
@@ -28,8 +32,9 @@ export function CreateInviteModal({ visible, onClose }: Props) {
     setLoading(true);
     setError(null);
     try {
-      const res = await createApi().post<InviteResult>('/api/invites', {});
+      const res = await createApi(serverUrl, token).post<InviteResult>('/api/invites', {});
       setInvite(res.data);
+      onCreated?.();
     } catch (err: unknown) {
       const msg = (err as { response?: { data?: { error?: string } } })?.response?.data?.error ?? t('chat.inviteFailedCreate');
       setError(msg);

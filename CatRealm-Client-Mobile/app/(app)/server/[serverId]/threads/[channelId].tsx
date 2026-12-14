@@ -40,6 +40,7 @@ import { useMessageStore } from '@/stores/messageStore';
 import { hasChannelPermission, PERMISSIONS } from '@/utils/permissions';
 import type { Reaction } from '@/types';
 import { useTopBarPadding } from '@/hooks/useTopBarPadding';
+import { captureAccountSession } from '@/lib/accountSession';
 
 const EMPTY: Message[] = [];
 
@@ -117,22 +118,25 @@ export default function ThreadScreen() {
     title?: string;
   }>();
   const threadServer = useServerStore((s) => (serverId ? s.byId(serverId) : undefined));
+  const activeServerId = useServerStore((s) => s.activeServerId);
+  const realmChannelSyncPending = useServerStore((s) => s.realmChannelSyncPending);
+  const realmChannelSyncFailed = useServerStore((s) => s.realmChannelSyncFailed);
   const parentChannel = useServerStore((s) =>
     serverId ? (s.channels[serverId] ?? []).find((c) => c.id === parentChannelId) : undefined,
   );
   const isForumPost = parentChannel?.type === 'forum';
-
-  useEffect(() => {
-    if (!isForumPost || !threadId) return;
-    const markRead = () => { void createApi().post(`/api/threads/${threadId}/read`).catch(() => {}); };
-    markRead();
-    return markRead;
-  }, [isForumPost, threadId]);
-
   const selfUser = useAuthStore((s) => s.user);
   const authServerUrl = useAuthStore((s) => s.serverUrl);
-  // Central accounts' auth URL is Central; realm uploads and emotes resolve against the realm.
-  const serverUrl = threadServer?.url ?? authServerUrl;
+  // Central accounts' auth URL is Central; Realm requests require a known member Realm.
+  const serverUrl = threadServer?.url ?? (selfUser?.accountType === 'central' ? null : authServerUrl);
+  const realmReady = selfUser?.accountType !== 'central'
+    || (activeServerId === serverId && !!threadServer && !!parentChannel
+      && realmChannelSyncPending !== serverId && realmChannelSyncFailed !== serverId);
+
+  useEffect(() => {
+    if (!isForumPost || !threadId || !serverUrl || !realmReady) return;
+    void createApi(serverUrl, threadServer?.token || undefined).post(`/api/threads/${threadId}/read`).catch(() => {});
+  }, [isForumPost, threadId, serverUrl, threadServer?.token, realmReady]);
   const expressionLookup = useExpressionLookup(serverUrl);
   const requestEdit = useMessageStore((s) => s.requestEdit);
   const requestDelete = useMessageStore((s) => s.requestDelete);
@@ -163,24 +167,28 @@ export default function ThreadScreen() {
 
   // Load thread info + initial messages
   useEffect(() => {
-    if (!threadId) return;
+    if (!threadId || !serverUrl || !realmReady) return;
+    const session = captureAccountSession();
+    let cancelled = false;
     setLoading(true);
     setMessages(EMPTY);
     setHasMore(true);
     setEarliestAt(null);
 
-    void createApi()
+    void createApi(serverUrl, threadServer?.token || undefined)
       .get<Message[]>(`/api/threads/${threadId}/messages`, { params: { limit: 50 } })
       .then((res) => {
+        if (cancelled || !session.isSameSession()) return;
         const msgs = res.data ?? [];
         setMessages(msgs);
         setHasMore(msgs.length >= 50);
         setEarliestAt(msgs[0]?.created_at ?? null);
-      }).catch(() => {}).finally(() => setLoading(false));
+      }).catch(() => {}).finally(() => { if (!cancelled && session.isSameSession()) setLoading(false); });
 
     // Listen for new thread messages on the socket
-    const socket = getSocket();
+    const socket = getSocket(serverUrl);
     const handler = (msg: Message) => {
+      if (cancelled || !session.isSameSession()) return;
       if (msg.thread_id === threadId) {
         setMessages((prev) => {
           if (prev.some((m) => m.id === msg.id)) return prev;
@@ -192,14 +200,16 @@ export default function ThreadScreen() {
     const join = () => socket?.emit('thread:join', threadId);
     join();
     // Edits, deletions and reactions on thread messages also go only to the thread room.
-    const patch = (messageId: string, update: (m: Message) => Message) =>
+    const patch = (messageId: string, update: (m: Message) => Message) => {
+      if (cancelled || !session.isSameSession()) return;
       setMessages((prev) => prev.map((m) => (m.id === messageId ? update(m) : m)));
+    };
     const onEdited = (e: { messageId: string; content: string; threadId?: string | null; embeds_enabled?: number }) => {
       if (e.threadId !== threadId) return;
       patch(e.messageId, (m) => ({ ...m, content: e.content, edited: 1, embeds_enabled: e.embeds_enabled ?? m.embeds_enabled }));
     };
     const onDeleted = (e: { messageId: string; threadId?: string | null }) => {
-      if (e.threadId !== threadId) return;
+      if (e.threadId !== threadId || cancelled || !session.isSameSession()) return;
       setMessages((prev) => prev.filter((m) => m.id !== e.messageId));
     };
     const onReactions = (e: { messageId: string; threadId?: string | null; reactions: Reaction[] }) => {
@@ -226,29 +236,36 @@ export default function ThreadScreen() {
     socket?.on('safety:artifact:update', onSafetyArtifact);
     return () => {
       socket?.off('connect', join);
+      cancelled = true;
       socket?.off('message:new', handler);
       socket?.off('message:edited', onEdited);
       socket?.off('message:deleted', onDeleted);
       socket?.off('message:reaction:update', onReactions);
       socket?.off('safety:artifact:update', onSafetyArtifact);
     };
-  }, [threadId]);
+  }, [threadId, serverUrl, threadServer?.token, realmReady]);
 
   // The post body is the thread's parent message, which the thread message list excludes.
   useEffect(() => {
-    if (!isForumPost || !parentChannelId || !threadId) return;
-    void createApi()
+    if (!isForumPost || !parentChannelId || !threadId || !serverUrl || !realmReady) return;
+    const session = captureAccountSession();
+    let cancelled = false;
+    void createApi(serverUrl, threadServer?.token || undefined)
       .get<ForumPost[]>('/api/threads/forum', { params: { channelId: parentChannelId, archived: 1 } })
-      .then((res) => setForumPost(res.data?.find((p) => p.id === threadId) ?? null))
+      .then((res) => { if (!cancelled && session.isSameSession()) setForumPost(res.data?.find((p) => p.id === threadId) ?? null); })
       .catch(() => {});
-  }, [isForumPost, parentChannelId, threadId]);
+    return () => { cancelled = true; };
+  }, [isForumPost, parentChannelId, threadId, serverUrl, threadServer?.token, realmReady]);
 
   const handleLoadMore = useCallback(() => {
-    if (loadingOlder || !hasMore || !earliestAt || !threadId) return;
+    if (loadingOlder || !hasMore || !earliestAt || !threadId || !serverUrl || !realmReady) return;
+    const session = captureAccountSession();
     setLoadingOlder(true);
-    void createApi()
+    void createApi(serverUrl, threadServer?.token || undefined)
       .get<Message[]>(`/api/threads/${threadId}/messages`, { params: { limit: 50, before: earliestAt } })
       .then((res) => {
+        if (!session.isSameSession() || (selfUser?.accountType === 'central'
+          && useServerStore.getState().activeServerId !== serverId)) return;
         const older = res.data ?? [];
         setMessages((prev) => {
           const ids = new Set(prev.map((m) => m.id));
@@ -259,12 +276,12 @@ export default function ThreadScreen() {
         if (older[0]) setEarliestAt(older[0].created_at);
       })
       .catch(() => {})
-      .finally(() => setLoadingOlder(false));
-  }, [loadingOlder, hasMore, earliestAt, threadId]);
+      .finally(() => { if (session.isSameSession()) setLoadingOlder(false); });
+  }, [loadingOlder, hasMore, earliestAt, threadId, serverUrl, threadServer?.token, realmReady, selfUser?.accountType, serverId]);
 
   const handleChangeText = (text: string) => {
     setDraft(text);
-    const socket = getSocket();
+    const socket = serverUrl && realmReady ? getSocket(serverUrl) : null;
     if (socket && parentChannelId) {
       clearTimeout(typingTimerRef.current);
       if (!text.trim()) {
@@ -292,8 +309,13 @@ export default function ThreadScreen() {
     options?: ComposerSendOptions,
   ) => {
     const text = (serializedText ?? draft).trim();
-    if ((!text && !attachments?.length) || !parentChannelId) return;
-    getSocket()?.emit('message:send', {
+    if ((!text && !attachments?.length) || !parentChannelId) return false;
+    const socket = serverUrl && realmReady ? getSocket(serverUrl) : null;
+    if (!socket?.connected) {
+      Alert.alert('Message not sent', 'Reconnect to this realm and try again.');
+      return false;
+    }
+    socket.emit('message:send', {
       channelId: parentChannelId,
       content: text,
       threadId,
@@ -311,6 +333,7 @@ export default function ThreadScreen() {
     setReplyTo(null);
     clearTimeout(typingTimerRef.current);
     typingActiveRef.current = false;
+    return true;
   };
 
   const handleAvatarPress = useCallback((userId: string) => {
@@ -320,7 +343,7 @@ export default function ThreadScreen() {
   const handleLongPress = useCallback((msg: Message) => setActiveMessage(msg), []);
 
   const handleToggleReaction = useCallback((messageId: string, emoji: string) => {
-    const socket = getSocket();
+    const socket = serverUrl && realmReady ? getSocket(serverUrl) : null;
     if (!canReact || !parentChannelId) return;
     if (!socket?.connected) {
       Alert.alert(t('common.error'), t('chat.reactionFailed'));
@@ -329,7 +352,7 @@ export default function ThreadScreen() {
     socket.emit('message:react', { messageId, channelId: parentChannelId, emoji }, (reply: { status?: string; error?: string }) => {
       if (reply?.status !== 'ok') Alert.alert(t('common.error'), reply?.error || t('chat.reactionFailed'));
     });
-  }, [canReact, parentChannelId, t]);
+  }, [canReact, parentChannelId, serverUrl, realmReady, t]);
 
   // FlatList is inverted — display reversed
   const displayMessages = [...messages].reverse();
@@ -451,7 +474,7 @@ export default function ThreadScreen() {
           setActiveMessage(null);
         }}
         onEdit={(nextText) => {
-          if (activeMessage) requestEdit(activeMessage.id, nextText);
+          if (activeMessage) requestEdit(activeMessage.id, nextText, serverUrl ?? undefined);
         }}
         onReply={() => {
           setReplyTo(activeMessage);
@@ -462,7 +485,7 @@ export default function ThreadScreen() {
           setActiveMessage(null);
         }}
         onDelete={() => {
-          if (activeMessage) requestDelete(activeMessage.id, activeMessage.channel_id);
+          if (activeMessage) requestDelete(activeMessage.id, activeMessage.channel_id, serverUrl ?? undefined);
         }}
         onReport={activeMessage && activeMessage.user_id !== selfUser?.id && reportableSafetyArtifacts(activeMessage.content, activeMessage.attachments).length ? () => {
           const message = activeMessage;

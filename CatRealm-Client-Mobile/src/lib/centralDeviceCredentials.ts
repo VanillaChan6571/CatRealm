@@ -3,6 +3,7 @@ import { CryptoDigestAlgorithm, digestStringAsync, getRandomBytes, randomUUID } 
 import {
   accountCentralDeviceSecretKey,
   accountDeviceDmPrivateKeyKey,
+  accountDeviceDmPqSeedKey,
   accountDeviceIdKey,
   accountDeviceNotificationPrivateKeyKey,
   secureStorage,
@@ -130,9 +131,14 @@ export async function adoptCentralSessionDevice(userId: string, username: string
   if (oldId && oldId !== deviceId) {
     await Promise.all([
       secureStorage.remove(accountDeviceDmPrivateKeyKey(userId)),
+      secureStorage.remove(accountDeviceDmPqSeedKey(userId)),
       secureStorage.remove(accountDeviceNotificationPrivateKeyKey(userId)),
     ]);
     await clearConversationSecretsForAccount(userId);
+  } else if (!oldId) {
+    // A previous sign-out may have removed the ID but left its V3 seed behind.
+    // Never attach that seed to a newly assigned device identity.
+    await secureStorage.remove(accountDeviceDmPqSeedKey(userId));
   }
   await Promise.all([
     secureStorage.set(keys.id, deviceId),

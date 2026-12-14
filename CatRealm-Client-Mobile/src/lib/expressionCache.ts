@@ -19,6 +19,11 @@ export type ExpressionEntry = {
 };
 export type ExpressionLookup = Map<string, ExpressionEntry>; // key = normalized name
 
+// Renamed Realm expressions retain their old shortcode names for messages and
+// reactions already sent. Keep aliases separate so pickers show only the new
+// canonical name.
+const aliasLookups = new WeakMap<ExpressionLookup, ExpressionLookup>();
+
 // Module-level cache: origin → lookup (empty map = loaded but none/failed)
 export const expressionCacheMap = new Map<string, ExpressionLookup | null>();
 const inflight = new Map<string, Promise<ExpressionLookup | null>>();
@@ -75,6 +80,7 @@ function resolveAssetUrl(
 
 function addManifestItems(
   lookup: ExpressionLookup,
+  aliases: ExpressionLookup,
   items: Record<string, unknown>[],
   origin: string,
   kind: 'emote' | 'sticker',
@@ -100,6 +106,18 @@ function addManifestItems(
     if (kind === 'emote' && !entry.emote) entry.emote = url;
     if (kind === 'sticker' && !entry.sticker) entry.sticker = url;
     lookup.set(name, entry);
+
+    if (source === 'server' && Array.isArray(item.aliases)) {
+      for (const rawAlias of item.aliases) {
+        if (typeof rawAlias !== 'string') continue;
+        const alias = normalizeExprName(rawAlias);
+        if (!alias || alias === name) continue;
+        const aliasEntry: ExpressionEntry = aliases.get(alias) ?? { name: rawName, origin, source };
+        if (kind === 'emote' && !aliasEntry.emote) aliasEntry.emote = url;
+        if (kind === 'sticker' && !aliasEntry.sticker) aliasEntry.sticker = url;
+        aliases.set(alias, aliasEntry);
+      }
+    }
   }
 }
 
@@ -109,6 +127,7 @@ function buildLookupFromManifest(
   source: 'server' | 'personal',
 ): ExpressionLookup {
   const lookup: ExpressionLookup = new Map();
+  const aliases: ExpressionLookup = new Map();
   const emotes = [
     ...(Array.isArray(data['anim-emotes']) ? data['anim-emotes'] as Record<string, unknown>[] : []),
     ...(Array.isArray(data.emotes) ? data.emotes as Record<string, unknown>[] : []),
@@ -118,8 +137,9 @@ function buildLookupFromManifest(
     ...(Array.isArray(data.stickers) ? data.stickers as Record<string, unknown>[] : []),
   ];
 
-  addManifestItems(lookup, emotes, origin, 'emote', source);
-  addManifestItems(lookup, stickers, origin, 'sticker', source);
+  addManifestItems(lookup, aliases, emotes, origin, 'emote', source);
+  addManifestItems(lookup, aliases, stickers, origin, 'sticker', source);
+  aliasLookups.set(lookup, aliases);
   return lookup;
 }
 
@@ -290,6 +310,16 @@ function pickFromEntry(
   return null;
 }
 
+function pickFromLookup(
+  lookup: ExpressionLookup | null | undefined,
+  name: string,
+  kindHint: ExpressionKind | null,
+): ResolvedExpression | null {
+  if (!lookup) return null;
+  return pickFromEntry(lookup.get(name), kindHint)
+    ?? pickFromEntry(aliasLookups.get(lookup)?.get(name), kindHint);
+}
+
 /**
  * Look up an emote/sticker from any cached manifest, reporting the kind found.
  * For external tokens (serverOrigin ≠ null), checks that server's manifest first,
@@ -318,7 +348,7 @@ export function resolveExpressionAsset(
       if (!ownerExpressionCacheMap.has(key) && !ownerInflight.has(key)) {
         void loadOwnerExpressionLookup(authOrigin, normalizedOwnerId);
       }
-      const hit = pickFromEntry(ownerExpressionCacheMap.get(key)?.get(normalizedName), kindHint);
+      const hit = pickFromLookup(ownerExpressionCacheMap.get(key), normalizedName, kindHint);
       if (hit) return hit;
     }
   }
@@ -338,8 +368,8 @@ export function resolveExpressionAsset(
 
   for (const origin of origins) {
     const hit =
-      pickFromEntry(personalExpressionCacheMap.get(origin)?.get(normalizedName), kindHint) ??
-      pickFromEntry(expressionCacheMap.get(origin)?.get(normalizedName), kindHint);
+      pickFromLookup(personalExpressionCacheMap.get(origin), normalizedName, kindHint) ??
+      pickFromLookup(expressionCacheMap.get(origin), normalizedName, kindHint);
     if (hit) return hit;
   }
   return null;

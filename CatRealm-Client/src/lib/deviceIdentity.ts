@@ -1,5 +1,7 @@
 import { createAuthenticatedApi } from './authApi';
 import { x25519 } from '@noble/curves/ed25519.js';
+import { forgetLocalPqDeviceKey, getExistingLocalPqPublicKey, getLocalPqPublicKey } from './pqDeviceKeys';
+import { clearLegacyPlaintextDMSecrets } from './legacyDMSecretStorage';
 
 const DEVICE_ID_KEY = 'catrealm.device-id';
 const DEVICE_NAME_KEY = 'catrealm.device-name';
@@ -19,6 +21,7 @@ export type UserDevice = {
   trustedAt: number | null;
   trustedByDeviceId: string | null;
   pushCapable: boolean;
+  dmPqPublicKey?: string | null;
   firstSeenAt: number;
   lastSeenAt: number;
   revokedAt: number | null;
@@ -70,6 +73,69 @@ function getOrCreatePrivateKey(baseKey: string) {
   return next;
 }
 
+function readExistingPrivateKey(baseKey: string): Uint8Array | null {
+  // Do not create a device id or migrate the legacy key on a diagnostic or
+  // decrypt path. Registration remains responsible for creating new keys.
+  const deviceId = localStorage.getItem(DEVICE_ID_KEY);
+  if (!deviceId) return null;
+  const encoded = localStorage.getItem(deviceKeyStorageKey(baseKey, deviceId))
+    ?? localStorage.getItem(baseKey);
+  if (!encoded) return null;
+  try {
+    const key = base64ToBytes(encoded);
+    if (key.length === 32 && bytesToBase64(key) === encoded) return key;
+  } catch { /* Report the same unavailable state for malformed local data. */ }
+  throw new Error('The local X25519 DM key is invalid. Keep this device data for recovery.');
+}
+
+export function requireExistingLocalDmPrivateKey(): Uint8Array {
+  const key = readExistingPrivateKey(DEVICE_DM_PRIVATE_KEY);
+  if (!key) throw new Error('The local X25519 DM key is unavailable. Re-approve this device.');
+  return key;
+}
+
+export function getExistingLocalDmPublicKey(): string | null {
+  const key = readExistingPrivateKey(DEVICE_DM_PRIVATE_KEY);
+  if (!key) return null;
+  try {
+    return bytesToBase64(x25519.getPublicKey(key));
+  } finally {
+    key.fill(0);
+  }
+}
+
+export type LocalDMDevicePublicKeyStatus = 'match' | 'mismatch' | 'missing-local' | 'missing-server' | 'unavailable';
+
+// Compare only the current device's public keys. No private key is generated,
+// stored, or returned, and the result contains no key material.
+export async function compareLocalDmDevicePublicKeys(serverDevice: {
+  id: string;
+  dmPublicKey: string | null;
+  dmPqPublicKey?: string | null;
+}): Promise<{ deviceIdMatches: boolean; x25519: LocalDMDevicePublicKeyStatus; mlKem1024: LocalDMDevicePublicKeyStatus }> {
+  const deviceIdMatches = !!serverDevice.id && localStorage.getItem(DEVICE_ID_KEY) === serverDevice.id;
+  if (!deviceIdMatches) return { deviceIdMatches, x25519: 'missing-local', mlKem1024: 'missing-local' };
+  const compare = (local: string | null, server: string | null | undefined): LocalDMDevicePublicKeyStatus => {
+    if (!local) return 'missing-local';
+    if (!server) return 'missing-server';
+    return local === server ? 'match' : 'mismatch';
+  };
+  let x25519Status: LocalDMDevicePublicKeyStatus;
+  try {
+    x25519Status = compare(getExistingLocalDmPublicKey(), serverDevice.dmPublicKey);
+  } catch {
+    x25519Status = 'unavailable';
+  }
+  let mlKem1024Status: LocalDMDevicePublicKeyStatus;
+  try {
+    const pqPublicKey = await getExistingLocalPqPublicKey(serverDevice.id);
+    mlKem1024Status = compare(pqPublicKey ? bytesToBase64(pqPublicKey) : null, serverDevice.dmPqPublicKey);
+  } catch {
+    mlKem1024Status = 'unavailable';
+  }
+  return { deviceIdMatches, x25519: x25519Status, mlKem1024: mlKem1024Status };
+}
+
 export function getLocalDeviceId() {
   let id = localStorage.getItem(DEVICE_ID_KEY);
   if (!id) {
@@ -81,12 +147,14 @@ export function getLocalDeviceId() {
 
 export function clearLocalDeviceIdentity(userId?: string) {
   const deviceId = localStorage.getItem(DEVICE_ID_KEY);
-  // Old unlabelled plaintext DM keys may belong to another account on this
-  // installation. Device removal cannot safely erase them without review.
+  clearLegacyPlaintextDMSecrets();
   if (deviceId) {
     // Only this device id's keys: other accounts' devices on this machine keep theirs.
     localStorage.removeItem(deviceKeyStorageKey(DEVICE_DM_PRIVATE_KEY, deviceId));
     localStorage.removeItem(deviceKeyStorageKey(DEVICE_NOTIFICATION_PRIVATE_KEY, deviceId));
+    void forgetLocalPqDeviceKey(deviceId).catch((error) => {
+      console.warn('[DM] Could not remove the local ML-KEM device key', error);
+    });
   }
   // The session proof secret can also identify another account's device on
   // this browser; a scoped removal must leave it available for that account.
@@ -97,24 +165,26 @@ export function clearLocalDeviceIdentity(userId?: string) {
   localStorage.removeItem(DEVICE_NOTIFICATION_PRIVATE_KEY);
 }
 
-export function getLocalDeviceDescriptor() {
+export async function getLocalDeviceDescriptor() {
   const platform = window.electron ? 'desktop' : 'web';
   const fallbackName = window.electron ? 'Desktop App' : `${browserName()} on web`;
   const dmPrivateKey = getOrCreatePrivateKey(DEVICE_DM_PRIVATE_KEY);
   const notificationPrivateKey = getOrCreatePrivateKey(DEVICE_NOTIFICATION_PRIVATE_KEY);
+  const dmPqPublicKey = await getLocalPqPublicKey(getLocalDeviceId());
   return {
     deviceId: getLocalDeviceId(),
     deviceName: localStorage.getItem(DEVICE_NAME_KEY) || fallbackName,
     platform,
     browserName: platform === 'web' ? browserName() : null,
     dmPublicKey: bytesToBase64(x25519.getPublicKey(dmPrivateKey)),
+    dmPqPublicKey: bytesToBase64(dmPqPublicKey),
     notificationPublicKey: bytesToBase64(x25519.getPublicKey(notificationPrivateKey)),
     dmAttachmentE2eeV1: true,
   } as const;
 }
 
 export async function registerCurrentDevice() {
-  const descriptor = getLocalDeviceDescriptor();
+  const descriptor = await getLocalDeviceDescriptor();
   const res = await createAuthenticatedApi().post<{ device: UserDevice }>('/api/devices/register', descriptor);
   return res.data.device;
 }

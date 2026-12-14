@@ -15,6 +15,8 @@ interface ProfileHeaderProps {
   resolvedBanner: string | null;
   bannerFailed: boolean;
   onBannerError: () => void;
+  /** Rounded-square avatar instead of a circle (the three-screen profile). */
+  squareAvatar?: boolean;
 }
 
 function getDisplayedName(profile: Profile, nickname: string | undefined): string {
@@ -34,6 +36,7 @@ export function ProfileHeader({
   resolvedBanner,
   bannerFailed,
   onBannerError,
+  squareAvatar = false,
 }: ProfileHeaderProps) {
   const nickname = useNicknamesStore(s => s.byScope[nicknameScope(inCentralContext)]?.[profile.id]);
   const displayedName = getDisplayedName(profile, nickname);
@@ -73,7 +76,7 @@ export function ProfileHeader({
       {/* Avatar & Name Section */}
       <div className="p-4 flex items-start gap-4">
         {/* Avatar */}
-        <div className="w-20 h-20 rounded-full avatar-bg flex items-center justify-center text-white text-2xl font-semibold overflow-hidden border-4 border-bg-primary shrink-0">
+        <div className={`w-20 h-20 ${squareAvatar ? 'rounded-2xl' : 'rounded-full'} avatar-bg flex items-center justify-center text-white text-2xl font-semibold overflow-hidden border-4 border-bg-primary shrink-0`}>
           <AvatarImage
             src={resolvedAvatar}
             alt={profile.username}

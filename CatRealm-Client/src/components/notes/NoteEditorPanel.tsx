@@ -40,8 +40,9 @@ export function NoteEditorPanel({ noteId, onBack }: NoteEditorPanelProps) {
   const [showLockDialog, setShowLockDialog] = useState(false);
   const [showDeleteConfirm, setShowDeleteConfirm] = useState(false);
   const [savedAt, setSavedAt] = useState<Date | null>(null);
-  // Track the PIN used to unlock so autosave can re-encrypt with it
+  // Keep unlock credentials in memory for saves, and clear them on note switch.
   const unlockedPinRef = useRef<string | null>(null);
+  const unlockedTotpRef = useRef<string | null>(null);
 
   const isDirtyRef = useRef(false);
   const saveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -54,6 +55,7 @@ export function NoteEditorPanel({ noteId, onBack }: NoteEditorPanelProps) {
     setPreviewMode(true);
     isDirtyRef.current = false;
     unlockedPinRef.current = null;
+    unlockedTotpRef.current = null;
     if (saveTimerRef.current) clearTimeout(saveTimerRef.current);
 
     if (lockType !== null) {
@@ -78,15 +80,22 @@ export function NoteEditorPanel({ noteId, onBack }: NoteEditorPanelProps) {
       if (saveTimerRef.current) clearTimeout(saveTimerRef.current);
       saveTimerRef.current = setTimeout(() => {
         setSaving(true);
-        const saveOptions = unlockedPinRef.current ? { pin: unlockedPinRef.current } : undefined;
-        void updateNote(noteId, newTitle, newBody, saveOptions).then(() => {
+        const saveOptions = unlockedPinRef.current
+          ? { pin: unlockedPinRef.current }
+          : unlockedTotpRef.current ? { totpCode: unlockedTotpRef.current } : undefined;
+        void updateNote(noteId, newTitle, newBody, saveOptions).then((saved) => {
           setSaving(false);
-          setSavedAt(new Date());
+          if (saved) {
+            isDirtyRef.current = false;
+            setSavedAt(new Date());
+          } else if (lockType === '2fa') {
+            unlockedTotpRef.current = null;
+            setShowUnlock(true);
+          }
         });
-        isDirtyRef.current = false;
       }, 1500);
     },
-    [noteId, updateNote],
+    [lockType, noteId, updateNote],
   );
 
   function handleTitleChange(e: React.ChangeEvent<HTMLInputElement>) {
@@ -99,18 +108,31 @@ export function NoteEditorPanel({ noteId, onBack }: NoteEditorPanelProps) {
     scheduleSave(title, e.target.value);
   }
 
-  function handleUnlocked(content: PersonalNoteContent, pin?: string) {
-    setTitle(content.title);
-    setBody(content.body);
+  function handleUnlocked(content: PersonalNoteContent, credential: string) {
+    if (!isDirtyRef.current) {
+      setTitle(content.title);
+      setBody(content.body);
+    }
     setIsLocked(false);
     setShowUnlock(false);
-    unlockedPinRef.current = pin ?? null;
+    unlockedPinRef.current = lockType === 'pin' ? credential : null;
+    unlockedTotpRef.current = lockType === '2fa' ? credential : null;
+    if (isDirtyRef.current) scheduleSave(title, body);
   }
 
   async function handleDelete() {
     if (saveTimerRef.current) clearTimeout(saveTimerRef.current);
-    await deleteNote(noteId);
-    setShowDeleteConfirm(false);
+    if (lockType === '2fa' && !unlockedTotpRef.current) {
+      setShowUnlock(true);
+      return;
+    }
+    const deleted = await deleteNote(noteId, unlockedTotpRef.current
+      ? { totpCode: unlockedTotpRef.current } : undefined);
+    if (deleted) setShowDeleteConfirm(false);
+    else if (lockType === '2fa') {
+      unlockedTotpRef.current = null;
+      setShowUnlock(true);
+    }
   }
 
   if (!noteMeta) return null;
@@ -275,7 +297,10 @@ export function NoteEditorPanel({ noteId, onBack }: NoteEditorPanelProps) {
           currentTitle={title}
           currentBody={body}
           currentLockType={lockType}
-          onLockChanged={(newPin) => { unlockedPinRef.current = newPin; }}
+          onLockChanged={(newPin, totpCode) => {
+            unlockedPinRef.current = newPin;
+            unlockedTotpRef.current = totpCode ?? null;
+          }}
         />
       )}
 

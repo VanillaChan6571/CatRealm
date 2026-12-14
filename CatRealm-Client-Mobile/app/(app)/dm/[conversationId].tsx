@@ -6,6 +6,7 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { View, FlatList, Image, StyleSheet, ActivityIndicator, Alert, KeyboardAvoidingView, Platform, TouchableOpacity, Share, Animated as RNAnimated, Dimensions, Modal, ScrollView } from 'react-native';
 import { LinearGradient } from 'expo-linear-gradient';
+import Animated, { FadeIn } from 'react-native-reanimated';
 import { useComposerKeyboardInset } from '@/hooks/useComposerKeyboardInset';
 import { dismissKeyboard } from '@/lib/dismissKeyboard';
 import { SafeAreaView } from '@/components/SafeAreaView';
@@ -25,7 +26,7 @@ import { buildDmContextText, dmContextPreviewText, parseDmContextText } from '@/
 import type { ComposerSendOptions, LocalComposerAttachment } from '@/components/MobileComposer';
 import { usePushSettingsStore } from '@/stores/pushSettingsStore';
 import { useCallStore } from '@/stores/callStore';
-import { fetchDMKeyManifest, deriveDMEncryptionState, areAllKeyHoldersBlocked, retryCurrentDeviceDMKey, type DMEncryptionState } from '@/lib/dmKeyStore';
+import { fetchDMKeyManifest, deriveDMEncryptionState, areAllKeyHoldersBlocked, getConversationSecretForSend, loadConversationSecretForCurrentDevice, retryCurrentDeviceDMKey, type DMEncryptionState } from '@/lib/dmKeyStore';
 import { useDeviceLayout } from '@/hooks/useDeviceLayout';
 import { getLocalDeviceId } from '@/lib/deviceIdentity';
 import type { DMConversation, DMMessage, Reaction } from '@/types';
@@ -35,14 +36,50 @@ import { DMRequestBanner } from '@/components/DMRequestBanner';
 import { canSendDM } from '@/lib/dmRequests';
 import { useBlockedUsersStore } from '@/stores/blockedUsersStore';
 import { DMKeyRecoveryPanel } from '@/components/DMKeyRecoveryPanel';
+import { DMV3UpgradeBanner } from '@/components/DMV3UpgradeBanner';
 import { SecureDMAttachments } from '@/components/SecureDMAttachments';
 import { hideReportedAttachments, hideReportedLinks, reportableSafetyArtifacts, safetyHiddenArtifactKeys } from '@/lib/safetyReporting';
 import { useTopBarPadding } from '@/hooks/useTopBarPadding';
+import { AnimatedTypingBar } from '@/components/AnimatedTypingBar';
 
 const EMPTY_DM_MESSAGES: DMMessage[] = [];
 const EMPTY_DM_PINS: DMPinnedEntry[] = [];
 const EMPTY_TYPING_USERS: string[] = [];
 const GROUP_THRESHOLD_MS = 5 * 60 * 1000;
+const dmChatEntrance = FadeIn.duration(160);
+
+type PendingDMMessage = {
+  id: string;
+  text: string;
+  serverText: string;
+  startedAt: number;
+  knownMessageIds: string[];
+  attachmentNames: string[];
+  status: 'awaiting' | 'unconfirmed';
+  localPending: true;
+};
+
+function isPendingDMMessage(message: DMMessage | PendingDMMessage): message is PendingDMMessage {
+  return 'localPending' in message;
+}
+
+function hasPendingMessageArrived(pending: PendingDMMessage, messages: DMMessage[], selfUserId: string): boolean {
+  return messages.some((message) =>
+    message.senderId === selfUserId &&
+    !pending.knownMessageIds.includes(message.id) &&
+    message.createdAt >= pending.startedAt - 2000 &&
+    message.text === pending.serverText &&
+    (message.attachments?.length ?? 0) === pending.attachmentNames.length,
+  );
+}
+
+function isTransientDmKeyCheckFailure(cause: unknown): boolean {
+  const error = cause as { code?: unknown; response?: { status?: unknown }; message?: unknown };
+  const status = Number(error?.response?.status);
+  if (Number.isFinite(status) && status >= 500) return true;
+  if (typeof error?.code === 'string' && ['ERR_NETWORK', 'ECONNABORTED', 'ETIMEDOUT'].includes(error.code)) return true;
+  return typeof error?.message === 'string' && /network request failed|network error|timed out/i.test(error.message);
+}
 
 // ─── HighlightChaser ──────────────────────────────────────────────────────────
 // A shimmer bar that sweeps left → right across the message row, giving the
@@ -148,6 +185,7 @@ interface DMMessageRowProps {
   expressionLookup?: ExpressionLookup | null;
   serverUrl?: string | null;
   imageScope?: string;
+  isVisible: boolean;
   isHighlighted: boolean;
   onMessageLongPress: (message: DMMessage, isSelf: boolean) => void;
   onOpenProfile: (userId: string) => void;
@@ -166,6 +204,7 @@ const DMMessageRow = memo(function DMMessageRow({
   expressionLookup,
   serverUrl,
   imageScope,
+  isVisible,
   isHighlighted,
   onMessageLongPress,
   onOpenProfile,
@@ -290,7 +329,7 @@ const DMMessageRow = memo(function DMMessageRow({
           {message.attachments?.some((attachment) => !attachment.encrypted) ? (
             <Text variant="caption" color={theme.colors.text3}>Server-readable legacy attachment</Text>
           ) : null}
-          <SecureDMAttachments message={message} />
+          <SecureDMAttachments message={message} isVisible={isVisible} />
           {message.editedAt != null ? (
             <Text variant="caption" color={theme.colors.text3}>{t('common.edited')}</Text>
           ) : null}
@@ -331,6 +370,7 @@ const DMMessageRow = memo(function DMMessageRow({
   prev.selfAvatar === next.selfAvatar &&
   prev.serverUrl === next.serverUrl &&
   prev.imageScope === next.imageScope &&
+  prev.isVisible === next.isVisible &&
   prev.onMessageLongPress === next.onMessageLongPress &&
   prev.onOpenProfile === next.onOpenProfile &&
   prev.onJumpToReply === next.onJumpToReply &&
@@ -356,6 +396,8 @@ export default function DMScreen() {
 
   const [draft, setDraft] = useState('');
   const [sending, setSending] = useState(false);
+  const sendingRef = useRef(false);
+  const [pendingMessages, setPendingMessages] = useState<PendingDMMessage[]>([]);
   const [activeMessage, setActiveMessage] = useState<DMMessage | null>(null);
   const [safetyReportTarget, setSafetyReportTarget] = useState<SafetyReportTarget | null>(null);
   const [hiddenSafetyArtifacts, setHiddenSafetyArtifacts] = useState<Record<string, string[]>>({});
@@ -365,17 +407,31 @@ export default function DMScreen() {
   const [historyHeadId, setHistoryHeadId] = useState<string | null>(null);
   const [pendingJumpId, setPendingJumpId] = useState<string | null>(null);
   const [highlightedMessageId, setHighlightedMessageId] = useState<string | null>(null);
+  const [visibleMessageIds, setVisibleMessageIds] = useState<Set<string>>(() => new Set());
+  const attachmentViewabilityConfig = useRef({ itemVisiblePercentThreshold: 10, minimumViewTime: 100 }).current;
+  const onAttachmentViewableItemsChanged = useRef(({ viewableItems }: { viewableItems: Array<{ item: DMMessage | PendingDMMessage }> }) => {
+    const next = new Set(viewableItems.filter(({ item }) => !isPendingDMMessage(item)).map(({ item }) => item.id));
+    setVisibleMessageIds((previous) => previous.size === next.size && [...previous].every((id) => next.has(id)) ? previous : next);
+  }).current;
   const [showE2EInfo, setShowE2EInfo] = useState(false);
   const [showNotificationControls, setShowNotificationControls] = useState(false);
   const [pinsOpen, setPinsOpen] = useState(false);
   const [searchOpen, setSearchOpen] = useState(false);
   const [actionsOpen, setActionsOpen] = useState(false);
   const [dmEncryptionState, setDmEncryptionState] = useState<DMEncryptionState | undefined>(undefined);
+  const [dmStateConversationId, setDmStateConversationId] = useState<string | null>(null);
+  const [dmActiveSuite, setDmActiveSuite] = useState<'v2' | 'v3' | null>(null);
+  const [dmActiveKeyVersion, setDmActiveKeyVersion] = useState<number | null>(null);
   const [keyHoldersBlocked, setKeyHoldersBlocked] = useState(false);
   const [localKeyNeedsTrust, setLocalKeyNeedsTrust] = useState(false);
   const [peerKeyRecoveryPending, setPeerKeyRecoveryPending] = useState(false);
   const [keyRefreshRevision, setKeyRefreshRevision] = useState(0);
-  const flatListRef = useRef<FlatList<DMMessage>>(null);
+  const [missingConversationId, setMissingConversationId] = useState<string | null>(null);
+  const [dmAccessBusy, setDmAccessBusy] = useState(false);
+  const [dmAccessError, setDmAccessError] = useState<string | null>(null);
+  const currentDmEncryptionState = dmStateConversationId === conversationId ? dmEncryptionState : undefined;
+  const verifiedDmAccessRef = useRef<{ conversationId: string; state: DMEncryptionState } | null>(null);
+  const flatListRef = useRef<FlatList<DMMessage | PendingDMMessage>>(null);
   const warpingToCurrentRef = useRef(false);
   const newestMessageIdRef = useRef<string | null>(null);
   const frozenMessagesRef = useRef<DMMessage[] | null>(null);
@@ -391,6 +447,7 @@ export default function DMScreen() {
   const conversation = useDMStore((s) =>
     s.conversations.find((c) => c.id === conversationId),
   );
+  const hasConversation = Boolean(conversation);
   const isOfficialSystemDM = conversation?.conversationKind === 'official_system';
   const otherPresenceStatus = usePresenceStore((s) =>
     conversation?.otherUserId ? (s.centralByUserId[conversation.otherUserId]?.status ?? null) : null,
@@ -414,10 +471,29 @@ export default function DMScreen() {
     if (failed.some((message) => message.systemData?.encryptedVersion === 2)) return 2;
     return 'unknown';
   }, [messages]);
+  const failedKeyVersions = useMemo(() => messages.filter((message) => message.systemType === 'decrypt_failed')
+    .map((message) => Number(message.systemData?.keyVersion))
+    .filter((version) => Number.isSafeInteger(version) && version > 0), [messages]);
   const keySyncRetryAt = useMemo(() => Math.max(0, ...messages
     .filter((message) => message.systemType === 'decrypt_failed' && message.systemData?.keySyncRateLimited === true)
     .map((message) => Number(message.systemData?.retryAt) || 0)), [messages]);
   const loading = useDMStore((s) => s.loading[conversationId] ?? false);
+  const latestPageStatus = useDMStore((s) => s.latestPageStatus[conversationId]);
+  const hasDmKeyAccess = currentDmEncryptionState === 'synced' && !localKeyNeedsTrust;
+  const currentHistoryFailed = useMemo(() => {
+    if (!decryptFailure || messages.some((message) => message.messageType === 'user')) return false;
+    return messages.some((message) => {
+      if (message.systemType !== 'decrypt_failed') return false;
+      const version = message.systemData?.keyVersion;
+      if (typeof version === 'number' && dmActiveKeyVersion != null) return version >= dmActiveKeyVersion;
+      return !(dmActiveSuite === 'v3' && message.systemData?.encryptedVersion === 2);
+    });
+  }, [decryptFailure, messages, dmActiveKeyVersion, dmActiveSuite]);
+  const showHistoryLoadError = (!hasConversation && missingConversationId === conversationId)
+    || (hasDmKeyAccess && latestPageStatus === 'error' && !loading);
+  const checkingDmAccess = !showHistoryLoadError && (!hasConversation || currentDmEncryptionState === undefined
+    || (hasDmKeyAccess && latestPageStatus !== 'ready'));
+  const showDmAccessPage = !isOfficialSystemDM && (!hasConversation || !hasDmKeyAccess || latestPageStatus !== 'ready' || currentHistoryFailed);
   const hasMore = useDMStore((s) => s.hasMore[conversationId] ?? true);
   const oldestCursor = useDMStore((s) => s.oldestCursor[conversationId] ?? null);
   const fetchMessages = useDMStore((s) => s.fetchMessages);
@@ -435,6 +511,13 @@ export default function DMScreen() {
   const pinMessage = useDMStore((s) => s.pinMessage);
   const unpinMessage = useDMStore((s) => s.unpinMessage);
   const selfUser = useAuthStore((s) => s.user);
+  useEffect(() => {
+    if (!selfUser?.id) return;
+    setPendingMessages((current) => {
+      const remaining = current.filter((pending) => !hasPendingMessageArrived(pending, messages, selfUser.id));
+      return remaining.length === current.length ? current : remaining;
+    });
+  }, [messages, selfUser?.id]);
   const accountType = useAuthStore((s) => s.user?.accountType);
   const serverUrl = useAuthStore((s) => s.serverUrl);
   const dmMediaUrl = accountType === 'central' ? AUTH_BASE : (serverUrl ?? null);
@@ -442,12 +525,12 @@ export default function DMScreen() {
   const expressionLookup = useExpressionLookup(serverUrl);
   const dmSocketUrl = accountType === 'central' ? AUTH_BASE : (serverUrl ?? undefined);
 
-  // Reflect the conversation's E2EE state in the header badge. Reset to the calm
-  // default on conversation switch so we never flash a stale warning from the
-  // previous chat, then resolve the real per-device state from the key manifest.
-  useEffect(() => { setDmEncryptionState(undefined); setKeyHoldersBlocked(false); setLocalKeyNeedsTrust(false); }, [conversationId]);
+  // Resolve this device's active key before exposing the conversation. A server
+  // envelope alone is insufficient: the device must still be trusted and able
+  // to open its local or wrapped key. Keep the previous chat's state separate.
+  useEffect(() => { verifiedDmAccessRef.current = null; setDmEncryptionState(undefined); setDmStateConversationId(null); setDmActiveSuite(null); setDmActiveKeyVersion(null); setKeyHoldersBlocked(false); setLocalKeyNeedsTrust(false); setDmAccessError(null); }, [conversationId]);
   useEffect(() => {
-    if (!conversationId || isOfficialSystemDM) return;
+    if (!conversationId || !hasConversation || isOfficialSystemDM) return;
     let cancelled = false;
     (async () => {
       try {
@@ -456,16 +539,39 @@ export default function DMScreen() {
           getLocalDeviceId(),
         ]);
         if (!cancelled) {
-          const encryptionState = deriveDMEncryptionState(manifest, deviceId);
+          const localDevice = manifest.devices.find((device) => device.id === deviceId && device.userId === selfUser?.id);
+          const envelopeState = deriveDMEncryptionState(manifest, deviceId);
+          let encryptionState: DMEncryptionState = envelopeState;
+          if (envelopeState === 'synced') {
+            if (localDevice?.dmTrustState !== 'trusted' || manifest.activeKeyVersion == null) {
+              encryptionState = 'locked';
+            } else {
+              const secret = await loadConversationSecretForCurrentDevice(
+                conversationId, manifest.activeKeyVersion, false, manifest.activeSuite ?? 'v2',
+              );
+              if (cancelled) return;
+              encryptionState = secret ? 'synced' : 'locked';
+            }
+          }
+          verifiedDmAccessRef.current = { conversationId, state: encryptionState };
           setDmEncryptionState(encryptionState);
+          setDmStateConversationId(conversationId);
+          setDmActiveSuite(manifest.activeSuite ?? (manifest.activeKeyVersion == null ? null : 'v2'));
+          setDmActiveKeyVersion(manifest.activeKeyVersion);
           setKeyHoldersBlocked(encryptionState === 'locked' && areAllKeyHoldersBlocked(manifest));
+          setDmAccessError(null);
         }
-      } catch {
-        // Leave the badge in its default look if we can't determine the state.
+      } catch (error) {
+        if (cancelled) return;
+        const canKeepVerifiedKey = verifiedDmAccessRef.current?.conversationId === conversationId
+          && verifiedDmAccessRef.current.state === 'synced' && isTransientDmKeyCheckFailure(error);
+        setDmEncryptionState((current) => canKeepVerifiedKey && current === 'synced' ? current : 'locked');
+        setDmStateConversationId(conversationId);
+        setDmAccessError(error instanceof Error ? error.message : 'Could not check this device’s DM key.');
       }
     })();
     return () => { cancelled = true; };
-  }, [conversationId, messages.length, keyRefreshRevision, isOfficialSystemDM]);
+  }, [conversationId, keyRefreshRevision, hasConversation, isOfficialSystemDM, selfUser?.id]);
 
   useEffect(() => {
     const socket = getSocket(AUTH_BASE);
@@ -473,40 +579,63 @@ export default function DMScreen() {
     const onKeysUpdated = (payload: { conversationId?: string }) => {
       if (payload.conversationId === conversationId) setKeyRefreshRevision((value) => value + 1);
     };
+    const onTrustUpdated = () => setKeyRefreshRevision((value) => value + 1);
     socket.on('dm:keys:updated', onKeysUpdated);
-    return () => { socket.off('dm:keys:updated', onKeysUpdated); };
+    socket.on('device:trust-updated', onTrustUpdated);
+    return () => {
+      socket.off('dm:keys:updated', onKeysUpdated);
+      socket.off('device:trust-updated', onTrustUpdated);
+    };
   }, [conversationId]);
 
   useFocusEffect(
     useCallback(() => {
-      let cancelled = false;
       warpingToCurrentRef.current = false;
       setHistoryHeadId(null);
       setPendingJumpId(null);
       setIsScrollingOld(false);
-      setActiveConversationId(conversationId);
-
-      void (async () => {
-        if (!useDMStore.getState().conversations.find((c) => c.id === conversationId)) {
-          await fetchConversations();
-        }
-        if (cancelled) return;
-        await Promise.all([
-          fetchMessages(conversationId),
-          markAsRead(conversationId),
-          ...(isOfficialSystemDM ? [] : [fetchPins(conversationId)]),
-        ]);
-      })();
 
       return () => {
-        cancelled = true;
         releaseMessages(conversationId);
         if (useDMStore.getState().activeConversationId === conversationId) {
           setActiveConversationId(null);
         }
       };
-    }, [conversationId, fetchConversations, fetchMessages, markAsRead, fetchPins, releaseMessages, setActiveConversationId, isOfficialSystemDM]),
+    }, [conversationId, releaseMessages, setActiveConversationId]),
   );
+
+  useEffect(() => {
+    if (!isFocused || !conversationId || hasConversation) return;
+    let cancelled = false;
+    void fetchConversations().then(() => {
+      if (!cancelled && !useDMStore.getState().conversations.some((item) => item.id === conversationId)) {
+        setMissingConversationId(conversationId);
+      }
+    });
+    return () => { cancelled = true; };
+  }, [isFocused, conversationId, hasConversation, keyRefreshRevision, fetchConversations]);
+
+  useEffect(() => {
+    if (!isFocused || !conversationId) return;
+    if (!showDmAccessPage) {
+      setActiveConversationId(conversationId);
+    } else if (useDMStore.getState().activeConversationId === conversationId) {
+      setActiveConversationId(null);
+    }
+  }, [isFocused, conversationId, showDmAccessPage, setActiveConversationId]);
+
+  useEffect(() => {
+    if (!isFocused || !conversationId || !hasConversation) return;
+    if (isOfficialSystemDM || hasDmKeyAccess) void fetchMessages(conversationId);
+  }, [isFocused, conversationId, hasConversation, isOfficialSystemDM, hasDmKeyAccess, keyRefreshRevision, fetchMessages]);
+
+  useEffect(() => {
+    if (!isFocused || !conversationId || !hasConversation || showDmAccessPage) return;
+    void Promise.all([
+      markAsRead(conversationId),
+      ...(isOfficialSystemDM ? [] : [fetchPins(conversationId)]),
+    ]);
+  }, [isFocused, conversationId, hasConversation, isOfficialSystemDM, showDmAccessPage, markAsRead, fetchPins]);
 
   // Keep the visible rows fixed while newer messages arrive. Older pages
   // and edits to visible messages can still update the list.
@@ -527,12 +656,20 @@ export default function DMScreen() {
     return visible;
   }, [messages, historyHeadId]);
   const showOldMessagesBanner = isScrollingOld || Boolean(historyHeadId && messages[messages.length - 1]?.id !== historyHeadId);
+  const renderedMessages = useMemo<(DMMessage | PendingDMMessage)[]>(
+    () => historyHeadId ? displayMessages : [[...pendingMessages].reverse(), displayMessages].flat(),
+    [displayMessages, historyHeadId, pendingMessages],
+  );
 
   const handleSend = async (serializedText?: string, localAttachments?: LocalComposerAttachment[], options?: ComposerSendOptions) => {
     const body = (serializedText ?? draft).trim();
-    if ((!body && !localAttachments?.length) || sending || !canSend) return;
+    if ((!body && !localAttachments?.length) || sendingRef.current || !canSend) return;
+    sendingRef.current = true;
+    const pendingId = `local-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+    setHistoryHeadId(null);
+    flatListRef.current?.scrollToOffset({ offset: 0, animated: true });
     if (conversation?.otherUserId) {
-      getSocket(dmSocketUrl)?.emit('dm:typing:stop', { recipientId: conversation.otherUserId });
+      if (dmSocketUrl) getSocket(dmSocketUrl)?.emit('dm:typing:stop', { recipientId: conversation.otherUserId });
     }
     clearTimeout(typingTimerRef.current);
 
@@ -547,6 +684,18 @@ export default function DMScreen() {
       text = buildDmContextText({ v: 1, kind: 'reply', authorLabel, previewText: sourcePreview }, body);
     }
 
+    const pendingMessage: PendingDMMessage = {
+      id: pendingId,
+      text: body,
+      serverText: text,
+      startedAt: Date.now(),
+      knownMessageIds: messages.map((message) => message.id),
+      attachmentNames: localAttachments?.map((attachment) => attachment.name) ?? [],
+      status: 'awaiting',
+      localPending: true,
+    };
+    setPendingMessages((current) => [...current, pendingMessage]);
+
     setDraft('');
     setSending(true);
     try {
@@ -557,15 +706,32 @@ export default function DMScreen() {
         options,
       );
       if (ok) {
+        const arrived = selfUser?.id && hasPendingMessageArrived(
+          pendingMessage,
+          useDMStore.getState().messages[conversationId] ?? EMPTY_DM_MESSAGES,
+          selfUser.id,
+        );
+        if (arrived) setPendingMessages((current) => current.filter((message) => message.id !== pendingId));
+        else setTimeout(() => {
+          setPendingMessages((current) => current.map((message) => message.id === pendingId ? { ...message, status: 'unconfirmed' } : message));
+        }, 15000);
         setReplyToMessage(null);
       } else {
-        setDraft(body);
+        setPendingMessages((current) => current.filter((message) => message.id !== pendingId));
+        setDraft((current) => current || body);
         Alert.alert(t('chat.sendFailed'), t('chat.sendFailedMsg'));
       }
     } catch (error) {
-      setDraft(body);
+      const unconfirmed = error instanceof Error && error.message.includes('Delivery could not be confirmed');
+      if (unconfirmed) {
+        setPendingMessages((current) => current.map((message) => message.id === pendingId ? { ...message, status: 'unconfirmed' } : message));
+      } else {
+        setPendingMessages((current) => current.filter((message) => message.id !== pendingId));
+        setDraft((current) => current || body);
+      }
       Alert.alert(t('chat.sendFailed'), error instanceof Error ? error.message : t('chat.sendFailedMsg'));
     } finally {
+      sendingRef.current = false;
       setSending(false);
     }
   };
@@ -578,8 +744,9 @@ export default function DMScreen() {
 
   const handleScroll = useCallback((event: { nativeEvent: { contentOffset: { y: number } } }) => {
     const distanceFromLatest = Math.abs(event.nativeEvent.contentOffset.y);
-    if (warpingToCurrentRef.current && distanceFromLatest < 50) {
+    if (distanceFromLatest < 50) {
       warpingToCurrentRef.current = false;
+      setHistoryHeadId(null);
     } else if (!warpingToCurrentRef.current && distanceFromLatest > 100) {
       setHistoryHeadId((current) => current ?? newestMessageIdRef.current);
     }
@@ -698,13 +865,29 @@ export default function DMScreen() {
   // Including highlightedMessageId here ensures the highlight row gets updated
   // even when renderItem is memoized via useCallback.
   const flatListExtraData = useMemo(
-    () => ({ expressionLookup, highlightedMessageId }),
-    [expressionLookup, highlightedMessageId],
+    () => ({ expressionLookup, highlightedMessageId, visibleMessageIds }),
+    [expressionLookup, highlightedMessageId, visibleMessageIds],
   );
 
   const renderItem = useCallback(
-    ({ item, index }: { item: DMMessage; index: number }) => {
-      const prev = displayMessages[index + 1] ?? null;
+    ({ item, index }: { item: DMMessage | PendingDMMessage; index: number }) => {
+      if (isPendingDMMessage(item)) {
+        return (
+          <View style={styles.msgRowWrap}>
+            <View style={[styles.pendingMessage, { backgroundColor: theme.colors.bgElev2, borderColor: theme.colors.lineSoft }]}>
+              <Text variant="caption" color={theme.colors.text3} style={{ fontWeight: '600', marginBottom: 4 }}>
+                {item.status === 'awaiting' ? 'Awaiting arrival completion' : 'Arrival unconfirmed — check this conversation before retrying'}
+              </Text>
+              {item.text ? <Text variant="body" color={theme.colors.text3}>{item.text}</Text> : null}
+              {item.attachmentNames.map((name, attachmentIndex) => (
+                <Text key={`${item.id}-${attachmentIndex}`} variant="caption" color={theme.colors.text3}>📎 {name}</Text>
+              ))}
+            </View>
+          </View>
+        );
+      }
+      const next = renderedMessages[index + 1] ?? null;
+      const prev = next && !isPendingDMMessage(next) ? next : null;
       const hidden = new Set([...hiddenConversationSafetyLinks, ...(hiddenSafetyArtifacts[item.id] ?? []), ...safetyHiddenArtifactKeys(item.safetyArtifacts)]);
       const visibleItem = hidden.size > 0 ? {
         ...item,
@@ -726,6 +909,7 @@ export default function DMScreen() {
             expressionLookup={expressionLookup}
             serverUrl={dmMediaUrl}
             imageScope={dmImageScope}
+            isVisible={visibleMessageIds.has(item.id)}
             isHighlighted={highlightedMessageId === item.id}
             onMessageLongPress={handleMessageLongPress}
             onOpenProfile={openProfile}
@@ -737,14 +921,14 @@ export default function DMScreen() {
       );
     },
     // displayMessages changes when messages arrive (expected). All other deps are stable.
-    [displayMessages, hiddenSafetyArtifacts, hiddenConversationSafetyLinks, selfUser, conversation, expressionLookup, dmMediaUrl, dmImageScope, highlightedMessageId, handleMessageLongPress, openProfile, handleJumpToReply, handleToggleReaction],
+    [renderedMessages, hiddenSafetyArtifacts, hiddenConversationSafetyLinks, selfUser, conversation, expressionLookup, dmMediaUrl, dmImageScope, visibleMessageIds, highlightedMessageId, handleMessageLongPress, openProfile, handleJumpToReply, handleToggleReaction, theme.colors.bgElev2, theme.colors.lineSoft, theme.colors.text3],
   );
 
   const handleDraftChange = (value: string) => {
     setDraft(value);
     if (!conversation?.otherUserId) return;
 
-    const socket = getSocket(dmSocketUrl);
+    const socket = dmSocketUrl ? getSocket(dmSocketUrl) : null;
     if (!socket) return;
 
     if (value.trim().length > 0) {
@@ -772,22 +956,73 @@ export default function DMScreen() {
     return () => {
       clearTimeout(typingTimerRef.current);
       if (conversation?.otherUserId) {
-        getSocket(dmSocketUrl)?.emit('dm:typing:stop', { recipientId: conversation.otherUserId });
+        if (dmSocketUrl) getSocket(dmSocketUrl)?.emit('dm:typing:stop', { recipientId: conversation.otherUserId });
       }
       typingActiveRef.current = false;
     };
   }, [conversation?.otherUserId, dmSocketUrl]);
 
-  // Header E2EE badge appearance, driven by this device's encryption state.
-  // Defaults to the calm "synced" look until the manifest resolves so we don't
-  // flash a warning on every conversation open.
+  useEffect(() => {
+    if (!showDmAccessPage) return;
+    setActiveMessage(null);
+    setReplyToMessage(null);
+    setSafetyReportTarget(null);
+    setReactionsSheetState({ open: false, reactions: null, initialEmoji: null });
+    setPinsOpen(false);
+    setSearchOpen(false);
+  }, [showDmAccessPage]);
+  const handleDmAccessRetry = async () => {
+    if (dmAccessBusy || !conversationId) return;
+    setDmAccessBusy(true);
+    setDmAccessError(null);
+    try {
+      if (currentDmEncryptionState === 'pending') {
+        const activated = await getConversationSecretForSend(conversationId);
+        if (!activated) throw new Error('Both people need approved, updated devices before this DM can start.');
+      } else {
+        const secret = await retryCurrentDeviceDMKey(conversationId);
+        if (!secret) throw new Error('This device has no current DM key copy. Use the recovery or device approval options below.');
+      }
+      setKeyRefreshRevision((value) => value + 1);
+    } catch (error) {
+      setDmAccessError(error instanceof Error ? error.message : 'Could not refresh this device’s DM key.');
+    } finally {
+      setDmAccessBusy(false);
+    }
+  };
+
   const encryptionBadge = localKeyNeedsTrust
     ? { Icon: ShieldAlert, color: '#f87171', border: 'rgba(248,113,113,0.4)', bg: 'rgba(248,113,113,0.08)', label: 'Verify device' }
-    : dmEncryptionState === 'pending'
+    : currentDmEncryptionState === 'pending'
     ? { Icon: LockOpen, color: '#fbbf24', border: 'rgba(251,191,36,0.4)', bg: 'rgba(251,191,36,0.08)', label: 'Pending' }
-    : dmEncryptionState === 'locked'
+    : currentDmEncryptionState === 'locked'
       ? { Icon: ShieldAlert, color: '#f87171', border: 'rgba(248,113,113,0.4)', bg: 'rgba(248,113,113,0.08)', label: 'Locked' }
-      : { Icon: Lock, color: '#34d399', border: 'rgba(52,211,153,0.4)', bg: 'rgba(52,211,153,0.08)', label: 'E2EE' };
+      : { Icon: Lock, color: '#34d399', border: 'rgba(52,211,153,0.4)', bg: 'rgba(52,211,153,0.08)', label: dmActiveSuite === 'v3' ? 'E2EE - V3' : 'E2EE' };
+
+  const dmSecurityPanels = isFocused && conversationId && conversation && !isOfficialSystemDM ? <>
+    <DMV3UpgradeBanner
+      conversationId={conversationId}
+      onChanged={() => setKeyRefreshRevision((value) => value + 1)}
+      onOpenAccountSecurity={() => router.push({ pathname: '/settings', params: { section: 'account-security' } })}
+    />
+    <DMKeyRecoveryPanel
+      conversationId={conversationId}
+      otherUsername={conversation.otherDisplayName ?? conversation.otherUsername}
+      onIncomingChange={setPeerKeyRecoveryPending}
+      onLocalKeyNeedsTrustChange={setLocalKeyNeedsTrust}
+      decryptFailure={decryptFailure}
+      failedKeyVersions={failedKeyVersions}
+      keySyncRetryAt={keySyncRetryAt}
+      onRetryMessages={async () => {
+        if (decryptFailure !== 'rate_limited') {
+          for (const version of failedKeyVersions) await retryCurrentDeviceDMKey(conversationId, version).catch(() => null);
+          if (!failedKeyVersions.length) await retryCurrentDeviceDMKey(conversationId);
+        }
+        setKeyRefreshRevision((value) => value + 1);
+      }}
+      onOpenDeviceSettings={() => router.push({ pathname: '/settings', params: { section: 'account-security' } })}
+    />
+  </> : null;
 
   return (
     <KeyboardAvoidingView
@@ -839,7 +1074,7 @@ export default function DMScreen() {
             {conversationId}
           </Text>
         )}
-        {!isOfficialSystemDM && <TouchableOpacity
+        {!isOfficialSystemDM && !checkingDmAccess && <TouchableOpacity
           onPress={() => setShowE2EInfo(true)}
           accessibilityLabel={t('chat.e2eeInfo')}
           style={{ flexDirection: 'row', alignItems: 'center', gap: 3, paddingHorizontal: 8, paddingVertical: 4, borderRadius: 8, borderWidth: 1, borderColor: encryptionBadge.border, backgroundColor: encryptionBadge.bg }}
@@ -849,16 +1084,16 @@ export default function DMScreen() {
         </TouchableOpacity>}
         {/* Video call button intentionally absent (parity with desktop): camera is
             volunteered from inside a call, never forced by the call action. */}
-        {conversationId && !isOfficialSystemDM && (
+        {conversationId && !isOfficialSystemDM && !showDmAccessPage && (
           <IconBtn icon={Phone} onPress={() => initiateDMCall(conversationId, 'audio')} accessibilityLabel={t('chat.startAudioCall')} />
         )}
-        {conversationId && isTablet && !isOfficialSystemDM ? (
+        {conversationId && isTablet && !isOfficialSystemDM && !showDmAccessPage ? (
           <>
             <IconBtn icon={Search} onPress={() => setSearchOpen(true)} accessibilityLabel={t('chat.searchTitle')} />
             <IconBtn icon={Pin} onPress={() => setPinsOpen(true)} accessibilityLabel={t('server.pinnedAccessibility')} />
             <IconBtn icon={dmMuted ? BellOff : Bell} onPress={() => setShowNotificationControls(true)} accessibilityLabel={t('chat.dmNotifSettings')} />
           </>
-        ) : conversationId && !isOfficialSystemDM ? (
+        ) : conversationId && !isOfficialSystemDM && !showDmAccessPage ? (
           <IconBtn
             icon={EllipsisVertical}
             onPress={() => setActionsOpen(true)}
@@ -867,30 +1102,68 @@ export default function DMScreen() {
         ) : null}
       </View>
 
-      {dmEncryptionState === 'locked' && keyHoldersBlocked && (
-        <View style={{ marginHorizontal: 12, marginTop: 8, paddingHorizontal: 12, paddingVertical: 8, borderRadius: 8, borderWidth: 1, borderColor: 'rgba(251,191,36,0.4)', backgroundColor: 'rgba(251,191,36,0.08)' }}>
-          <Text variant="caption" style={{ color: '#fbbf24' }}>{t('chat.retrustBanner')}</Text>
-        </View>
+      {showDmAccessPage && (
+        <ScrollView style={{ flex: 1 }} contentContainerStyle={styles.dmAccessPage} keyboardShouldPersistTaps="handled">
+          {checkingDmAccess ? (
+            <View style={styles.dmAccessContent}>
+              <Lock size={36} color={theme.colors.accent} />
+              <Text variant="title" accessibilityRole="header" style={styles.centerText}>
+                {t('chat.openingEncryptedDm')}
+              </Text>
+              <ActivityIndicator color={theme.colors.accent} accessible={false} />
+            </View>
+          ) : showHistoryLoadError ? (
+            <View style={styles.dmAccessContent}>
+              <Text variant="title" accessibilityRole="header" style={styles.centerText}>
+                {t('chat.dmHistoryLoadError')}
+              </Text>
+              <Pressable accessibilityRole="button" onPress={() => {
+                if (hasConversation) void fetchMessages(conversationId);
+                else {
+                  setMissingConversationId(null);
+                  setKeyRefreshRevision((value) => value + 1);
+                }
+              }}
+                style={{ paddingHorizontal: 12, paddingVertical: 9, borderRadius: 8, backgroundColor: theme.colors.accent }}>
+                <Text variant="bodySmall" color={theme.colors.textOnAccent}>{t('chat.retryDmHistory')}</Text>
+              </Pressable>
+            </View>
+          ) : <>
+            <View style={styles.dmAccessContent}>
+              <ShieldAlert size={36} color={currentDmEncryptionState === 'pending' ? '#fbbf24' : theme.colors.danger} />
+              <Text variant="title" accessibilityRole="header" style={styles.centerText}>
+                {hasDmKeyAccess ? 'DM key recovery' :
+                  currentDmEncryptionState === 'pending' ? 'Start this encrypted DM' :
+                    localKeyNeedsTrust ? 'Trust this device to read this DM' :
+                      dmActiveSuite === 'v3' ? 'V3 key needed on this device' : 'DM key needed on this device'}
+              </Text>
+              {!hasDmKeyAccess && <Text variant="bodySmall" color={theme.colors.text2} style={styles.centerText}>
+                {currentDmEncryptionState === 'pending'
+                  ? 'Both people need approved, updated devices before this conversation can create its first key. Starting will use V3 when this build supports it.'
+                  : 'Approve this device in Account Security or use the key recovery options below. Recovering messages requires an existing copy of the key.'}
+              </Text>}
+              {keyHoldersBlocked ? <Text variant="caption" style={[styles.centerText, { color: '#fbbf24' }]}>{t('chat.retrustBanner')}</Text> : null}
+              {dmAccessError ? <Text variant="caption" color={theme.colors.danger} style={styles.centerText}>{dmAccessError}</Text> : null}
+              {!hasDmKeyAccess && <View style={styles.dmAccessActions}>
+                <Pressable accessibilityRole="button" disabled={dmAccessBusy} onPress={() => void handleDmAccessRetry()}
+                  style={{ paddingHorizontal: 12, paddingVertical: 9, borderRadius: 8, backgroundColor: dmAccessBusy ? theme.colors.bgElev3 : theme.colors.accent }}>
+                  <Text variant="bodySmall" color={dmAccessBusy ? theme.colors.text3 : theme.colors.textOnAccent}>
+                    {dmAccessBusy ? 'Checking…' : currentDmEncryptionState === 'pending' ? 'Start encrypted DM' : 'Retry key sync'}
+                  </Text>
+                </Pressable>
+                <Pressable accessibilityRole="button" onPress={() => router.push({ pathname: '/settings', params: { section: 'account-security' } })}
+                  style={{ paddingHorizontal: 12, paddingVertical: 9, borderRadius: 8, backgroundColor: theme.colors.bgElev3 }}>
+                  <Text variant="bodySmall">Account Security</Text>
+                </Pressable>
+              </View>}
+            </View>
+            {dmSecurityPanels}
+          </>}
+        </ScrollView>
       )}
 
-      {isFocused && conversationId && conversation && !isOfficialSystemDM ? (
-        <DMKeyRecoveryPanel
-          conversationId={conversationId}
-          otherUsername={conversation.otherDisplayName ?? conversation.otherUsername}
-          onIncomingChange={setPeerKeyRecoveryPending}
-          onLocalKeyNeedsTrustChange={setLocalKeyNeedsTrust}
-          decryptFailure={decryptFailure}
-          keySyncRetryAt={keySyncRetryAt}
-          onRetryMessages={async () => {
-            if (decryptFailure !== 'rate_limited') await retryCurrentDeviceDMKey(conversationId);
-            await fetchMessages(conversationId);
-          }}
-          onOpenDeviceSettings={() => router.push({ pathname: '/settings', params: { section: 'account-security' } })}
-        />
-      ) : null}
-
       {/* Conversation actions sheet (search / pins / notifications) */}
-      <Sheet open={actionsOpen} onClose={() => setActionsOpen(false)} maxHeightFraction={0.4}>
+      <Sheet open={actionsOpen && !showDmAccessPage} onClose={() => setActionsOpen(false)} maxHeightFraction={0.4}>
         <View style={{ paddingHorizontal: 16, paddingBottom: 16, gap: 4 }}>
           {([
             { key: 'search', Icon: Search, label: t('chat.searchTitle'), onPress: () => setSearchOpen(true) },
@@ -1043,16 +1316,16 @@ export default function DMScreen() {
               {/* Body */}
               <ScrollView style={{ maxHeight: 340 }} contentContainerStyle={{ padding: 20, gap: 16 }}>
                 <View style={{ gap: 4 }}>
-                  <Text variant="body" style={{ fontWeight: '600' }}>{t('chat.dmV2TextHeading')}</Text>
+                  <Text variant="body" style={{ fontWeight: '600' }}>{dmActiveSuite === 'v3' ? 'V3 encrypted messages' : t('chat.dmV2TextHeading')}</Text>
                   <Text variant="caption" color={theme.colors.text2} style={{ lineHeight: 18 }}>
-                    {t('chat.dmV2TextDesc')}
+                    {dmActiveSuite === 'v3' ? 'New messages use a fresh conversation key. Earlier V2 messages remain readable with their original key.' : t('chat.dmV2TextDesc')}
                   </Text>
                 </View>
 
                 <View style={{ gap: 4 }}>
                   <Text variant="body" style={{ fontWeight: '600' }}>{t('chat.deviceKeyExchange')}</Text>
                   <Text variant="caption" color={theme.colors.text2} style={{ lineHeight: 18 }}>
-                    {t('chat.dmV2KeyDesc')}
+                    {dmActiveSuite === 'v3' ? 'Trusted devices receive the new key through a hybrid X25519 + ML-KEM-1024 envelope.' : t('chat.dmV2KeyDesc')}
                   </Text>
                 </View>
 
@@ -1066,7 +1339,7 @@ export default function DMScreen() {
                 <View style={{ backgroundColor: 'rgba(52,211,153,0.1)', borderRadius: 10, borderWidth: 1, borderColor: 'rgba(52,211,153,0.25)', padding: 12 }}>
                   <Text variant="caption" style={{ color: '#6ee7b7', lineHeight: 17 }}>
                     <Text variant="caption" style={{ fontWeight: '700', color: '#6ee7b7' }}>{t('chat.securityNote')}</Text>
-                    {t('chat.dmV2SecurityNote')}
+                    {dmActiveSuite === 'v3' ? ' V3 protects new key establishment. Older V2 history and notification previews have separate protection.' : t('chat.dmV2SecurityNote')}
                   </Text>
                 </View>
               </ScrollView>
@@ -1082,7 +1355,9 @@ export default function DMScreen() {
         </TouchableOpacity>
       </Modal>
 
-      <SwipeSidebarContainer style={{ overflow: 'hidden' }}>
+      {!showDmAccessPage ? <Animated.View style={{ flex: 1 }} entering={isOfficialSystemDM ? undefined : dmChatEntrance}>
+        {dmSecurityPanels}
+        <SwipeSidebarContainer style={{ overflow: 'hidden' }}>
         <View style={{ flex: 1 }}>
           <View style={{ flex: 1 }}>
           <FlatList
@@ -1096,10 +1371,12 @@ export default function DMScreen() {
             scrollEventThrottle={100}
             inverted
             maintainVisibleContentPosition={{ minIndexForVisible: 0, autoscrollToTopThreshold: 50 }}
-            data={displayMessages}
+            data={renderedMessages}
             keyExtractor={(item) => item.id}
             extraData={flatListExtraData}
             renderItem={renderItem}
+            viewabilityConfig={attachmentViewabilityConfig}
+            onViewableItemsChanged={onAttachmentViewableItemsChanged}
             style={{ flex: 1 }}
             contentContainerStyle={{ paddingVertical: 8 }}
             onEndReached={handleLoadOlder}
@@ -1123,10 +1400,8 @@ export default function DMScreen() {
               ) : null
             }
           />
-          {(typingUsers.length > 0 || showOldMessagesBanner) && (
             <View pointerEvents="box-none" style={styles.messageListOverlays}>
-            {typingUsers.length > 0 && (
-              <View style={[styles.typingBar, { backgroundColor: theme.colors.bgElev1, borderTopColor: theme.colors.lineSoft }]}>
+              <AnimatedTypingBar visible={typingUsers.length > 0} style={[styles.typingBar, { backgroundColor: theme.colors.bgElev1, borderTopColor: theme.colors.lineSoft }]}>
                 <Avatar
                   username={conversation?.otherUsername ?? t('notifications.someone')}
                   uri={conversation?.otherAvatar ?? null}
@@ -1134,11 +1409,10 @@ export default function DMScreen() {
                   shape="square"
                   showStatus={false}
                 />
-                <Text variant="caption" color={theme.colors.text3}>
+                <Text variant="caption" color={theme.colors.text3} numberOfLines={1}>
                   {t('chat.isTyping', { name: conversation?.otherDisplayName ?? conversation?.otherUsername ?? t('notifications.someone') })}
                 </Text>
-              </View>
-            )}
+              </AnimatedTypingBar>
             {showOldMessagesBanner && (
             <View style={[styles.oldMessagesBanner, { backgroundColor: theme.colors.bgElev1, borderTopColor: theme.colors.lineSoft }]}>
               <Text variant="caption" color={theme.colors.text3} style={{ flex: 1 }}>
@@ -1152,7 +1426,6 @@ export default function DMScreen() {
             </View>
             )}
             </View>
-          )}
           </View>
 
           {replyToMessage && (
@@ -1180,7 +1453,11 @@ export default function DMScreen() {
             value={draft}
             onChangeText={handleDraftChange}
             placeholder={t('chat.messagePlaceholder', { name: conversation?.otherDisplayName ?? conversation?.otherUsername ?? '' })}
-            onSend={(serializedText, _attachments, localAttachments, options) => void handleSend(serializedText, localAttachments, options)}
+            onSend={(serializedText, _attachments, localAttachments, options) => {
+              if (sendingRef.current) return false;
+              void handleSend(serializedText, localAttachments, options);
+              return undefined;
+            }}
             disabled={sending || !canSend}
             bottomInset={composerBottom}
             expressionLookup={expressionLookup}
@@ -1189,9 +1466,10 @@ export default function DMScreen() {
             voiceMessages
           />}
         </View>
-      </SwipeSidebarContainer>
+        </SwipeSidebarContainer>
+      </Animated.View> : null}
 
-      <MessageActionSheet
+      {!showDmAccessPage ? <MessageActionSheet
         open={Boolean(activeMessage)}
         onClose={() => setActiveMessage(null)}
         expressionLookup={expressionLookup}
@@ -1257,27 +1535,27 @@ export default function DMScreen() {
             });
           }
           : undefined}
-      />
+      /> : null}
 
-      <SafetyReportSheet
+      {!showDmAccessPage ? <SafetyReportSheet
         target={safetyReportTarget}
         onClose={() => setSafetyReportTarget(null)}
         onSubmitted={(messageId, artifactKey) => setHiddenSafetyArtifacts((current) => ({
           ...current,
           [messageId]: [...new Set([...(current[messageId] ?? []), artifactKey])],
         }))}
-      />
+      /> : null}
 
-      <MessageReactionsSheet
+      {!showDmAccessPage ? <MessageReactionsSheet
         open={reactionsSheetState.open}
         onClose={() => setReactionsSheetState({ open: false, reactions: null, initialEmoji: null })}
         reactions={reactionsSheetState.reactions}
         serverUrl={serverUrl}
         initialEmoji={reactionsSheetState.initialEmoji}
-      />
+      /> : null}
 
       {/* Search sheet */}
-      <DMSearchSheet
+      {!showDmAccessPage ? <DMSearchSheet
         open={searchOpen}
         onClose={() => setSearchOpen(false)}
         messages={messages}
@@ -1291,10 +1569,10 @@ export default function DMScreen() {
         hasOlder={hasMore}
         onLoadOlder={loadOlderForSearch}
         onSelectResult={jumpAfterSheetClose}
-      />
+      /> : null}
 
       {/* Pinned messages sheet */}
-      <Sheet open={pinsOpen} onClose={() => setPinsOpen(false)} maxHeightFraction={0.7}>
+      {!showDmAccessPage ? <Sheet open={pinsOpen} onClose={() => setPinsOpen(false)} maxHeightFraction={0.7}>
         <View style={{ paddingHorizontal: 16, paddingBottom: 8 }}>
           <Text variant="subtitle">{t('chat.pinnedMessages')}</Text>
         </View>
@@ -1346,13 +1624,35 @@ export default function DMScreen() {
             }}
           />
         )}
-      </Sheet>
+      </Sheet> : null}
     </SafeAreaView>
     </KeyboardAvoidingView>
   );
 }
 
 const styles = StyleSheet.create({
+  dmAccessPage: {
+    flexGrow: 1,
+    justifyContent: 'center',
+    alignSelf: 'center',
+    width: '100%',
+    maxWidth: 520,
+    padding: 24,
+    gap: 16,
+  },
+  dmAccessContent: {
+    alignItems: 'center',
+    gap: 12,
+  },
+  centerText: {
+    textAlign: 'center',
+  },
+  dmAccessActions: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    justifyContent: 'center',
+    gap: 8,
+  },
   header: {
     flexDirection: 'row',
     alignItems: 'center',
@@ -1456,11 +1756,17 @@ const styles = StyleSheet.create({
     gap: 10,
   },
   messageListOverlays: {
-    position: 'absolute',
-    right: 0,
-    bottom: 0,
-    left: 0,
     zIndex: 1,
+  },
+  pendingMessage: {
+    marginHorizontal: 12,
+    marginVertical: 6,
+    marginLeft: 52,
+    paddingHorizontal: 12,
+    paddingVertical: 9,
+    borderWidth: StyleSheet.hairlineWidth,
+    borderRadius: 10,
+    opacity: 0.8,
   },
   warpBtn: {
     borderRadius: 6,

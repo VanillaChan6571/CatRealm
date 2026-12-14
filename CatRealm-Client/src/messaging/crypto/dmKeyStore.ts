@@ -1,14 +1,31 @@
 import { create } from 'zustand';
 import { x25519 } from '@noble/curves/ed25519.js';
 import { createAuthenticatedApi } from '../../lib/authApi';
-import { getLocalDeviceId, getLocalDmPrivateKey } from '../../lib/deviceIdentity';
+import { getLocalDeviceId, requireExistingLocalDmPrivateKey } from '../../lib/deviceIdentity';
 import { getAllConversations } from '../persistence/dmStorage';
 import { getVaultConversationSecret, saveVaultConversationSecret } from '../../lib/dmKeyVault';
+import { useAuthStore } from '../../stores/authStore';
 
 import { bytesToBase64, base64ToBytes } from './base64';
 import { logDMKeyDebug, logDMKeyError } from './dmKeyDebug';
+import { unwrapDMSecretV3, wrapDMSecretV3 } from './dmHybridWrap';
+import { commitDMV3Secret, dmV3AcceptanceTranscript, dmV3ProposalTranscript,
+  hashDMV3Envelopes, hashDMV3Roster, signDMV3Mac, verifyDMV3Mac,
+  type DMV3UpgradeProposal, type WrappedKeyEntry } from './dmV3UpgradeCrypto';
+
+export type { DMV3UpgradeProposal } from './dmV3UpgradeCrypto';
+
+declare const __CATREALM_DM_V3_INITIATION_ENABLED__: boolean;
 
 const RECENT_DEVICE_TRUST_MS = 24 * 60 * 60 * 1000;
+
+export function canInitiateDMV3(): boolean {
+  // Vitest has a separate config without this build constant. Its fallback
+  // matches the V3-enabled 1.9.9 production build.
+  return typeof __CATREALM_DM_V3_INITIATION_ENABLED__ === 'boolean'
+    ? __CATREALM_DM_V3_INITIATION_ENABLED__
+    : true;
+}
 
 // Surfaces silent key-upload failures: when this device holds a conversation
 // secret but the server demands a fresh passkey/platform proof before it may
@@ -22,10 +39,11 @@ type DMKeyHealthState = {
   accountId: string | null;
   recentPasskeyApprovedDeviceId: string | null;
   reverifyForPasskeyApprovedDeviceId: string | null;
+  reverifyForPasskeyApprovedConversationId: string | null;
   setAccountId: (accountId: string) => void;
   notePasskeyApprovedDevice: (deviceId: string) => void;
-  markProofRequiredForTargets: (deviceIds: string[]) => void;
-  clearProofRequiredForTargets: (deviceIds: string[]) => void;
+  markProofRequiredForTargets: (deviceIds: string[], conversationId: string) => void;
+  clearProofRequiredForTargets: (deviceIds: string[], conversationId: string) => void;
 };
 export const useDMKeyHealthStore = create<DMKeyHealthState>((set) => ({
   proofRequired: false,
@@ -40,22 +58,27 @@ export const useDMKeyHealthStore = create<DMKeyHealthState>((set) => ({
   accountId: null,
   recentPasskeyApprovedDeviceId: null,
   reverifyForPasskeyApprovedDeviceId: null,
+  reverifyForPasskeyApprovedConversationId: null,
   setAccountId: (accountId) => set((state) => state.accountId === accountId ? state : {
     accountId,
     proofRequired: false,
     recentPasskeyApprovedDeviceId: null,
     reverifyForPasskeyApprovedDeviceId: null,
+    reverifyForPasskeyApprovedConversationId: null,
     updatedConversations: {},
   }),
   notePasskeyApprovedDevice: (deviceId) => set({ recentPasskeyApprovedDeviceId: deviceId }),
-  markProofRequiredForTargets: (deviceIds) => set((state) => (
+  markProofRequiredForTargets: (deviceIds, conversationId) => set((state) => (
     state.recentPasskeyApprovedDeviceId && deviceIds.includes(state.recentPasskeyApprovedDeviceId)
-      ? { reverifyForPasskeyApprovedDeviceId: state.recentPasskeyApprovedDeviceId }
+      ? { reverifyForPasskeyApprovedDeviceId: state.recentPasskeyApprovedDeviceId,
+        reverifyForPasskeyApprovedConversationId: conversationId }
       : state
   )),
-  clearProofRequiredForTargets: (deviceIds) => set((state) => (
-    state.reverifyForPasskeyApprovedDeviceId && deviceIds.includes(state.reverifyForPasskeyApprovedDeviceId)
-      ? { reverifyForPasskeyApprovedDeviceId: null, recentPasskeyApprovedDeviceId: null }
+  clearProofRequiredForTargets: (deviceIds, conversationId) => set((state) => (
+    state.reverifyForPasskeyApprovedConversationId === conversationId
+      && state.reverifyForPasskeyApprovedDeviceId && deviceIds.includes(state.reverifyForPasskeyApprovedDeviceId)
+      ? { reverifyForPasskeyApprovedDeviceId: null, reverifyForPasskeyApprovedConversationId: null,
+        recentPasskeyApprovedDeviceId: null }
       : state
   )),
 }));
@@ -78,10 +101,48 @@ export type DMKeyManifest = {
   attachmentEncryptionV1Enabled?: boolean;
   participantUserIds?: string[];
   activeKeyVersion: number | null;
+  activeSuite?: 'v2' | 'v3' | null;
+  activeProposalId?: string | null;
   upgradedAt: number | null;
   messageCount: number;
-  devices: Array<{ id: string; userId: string; deviceName: string; platform: string; dmPublicKey: string | null; notificationPublicKey: string | null; pushCapable: boolean; dmAttachmentE2eeV1?: boolean; dmTrustState: string; trustedAt?: number | null; trustedByDeviceId?: string | null; keyShareBlocked?: boolean; hasWrappedKeyVersions: number[] }>;
+  devices: Array<{ id: string; userId: string; deviceName: string; platform: string; dmPublicKey: string | null; dmPqPublicKey?: string | null; notificationPublicKey: string | null; pushCapable: boolean; dmAttachmentE2eeV1?: boolean; dmTrustState: string; trustedAt?: number | null; trustedByDeviceId?: string | null; keyShareBlocked?: boolean; hasWrappedKeyVersions: number[] }>;
 };
+
+export function activeDMSuite(manifest: DMKeyManifest): 'v2' | 'v3' | null {
+  // Old Central releases did not report a suite, but every active key they
+  // created was V2. A new conversation requires an upgraded Central.
+  return manifest.activeSuite ?? (manifest.activeKeyVersion == null ? null : 'v2');
+}
+
+function pinManifestFloor(manifest: DMKeyManifest) {
+  const deviceId = getLocalDeviceId();
+  const key = `catrealm.dm-crypto-floor.${deviceId}.${manifest.conversationId}`;
+  const stored = localStorage.getItem(key);
+  type DMFloor = { keyVersion: number; suite: 'v2' | 'v3' };
+  let floor: DMFloor | null = null;
+  if (stored) {
+    try {
+      floor = JSON.parse(stored) as DMFloor;
+      if (!Number.isSafeInteger(floor?.keyVersion) || floor.keyVersion < 1 || !['v2', 'v3'].includes(floor.suite)) {
+        throw new Error('Invalid DM encryption floor');
+      }
+    } catch { throw new Error('The DM encryption record is damaged on this device.'); }
+  }
+  const keyVersion = manifest.activeKeyVersion;
+  const suite = activeDMSuite(manifest);
+  if (suite === 'v3' && keyVersion != null && keyVersion > 1 && !manifest.activeProposalId) {
+    throw new Error('A V3 DM key change is missing its two-user upgrade record.');
+  }
+  if (floor && (keyVersion == null || !suite || keyVersion < floor.keyVersion
+    || (keyVersion === floor.keyVersion && suite !== floor.suite)
+    || (floor.suite === 'v3' && suite !== 'v3')
+    || (floor.suite === 'v2' && suite === 'v3' && !manifest.activeProposalId))) {
+    throw new Error('The DM encryption version moved backward. Sending is blocked until the conversation is checked.');
+  }
+  if (keyVersion != null && suite && (!floor || keyVersion > floor.keyVersion)) {
+    localStorage.setItem(key, JSON.stringify({ keyVersion, suite }));
+  }
+}
 
 export type DMKeyRecoveryRequest = {
   id: string;
@@ -98,11 +159,16 @@ export type DMKeyRecoveryRequest = {
   expiresAt: number;
 };
 
-export function canRequestPeerKeyRecovery(manifest: DMKeyManifest, userId: string, deviceId: string): boolean {
+export function canRequestPeerKeyRecovery(manifest: DMKeyManifest, userId: string, deviceId: string,
+  keyVersion: number | null = manifest.activeKeyVersion): boolean {
   if (manifest.activeKeyVersion == null) return false;
-  const version = manifest.activeKeyVersion;
-  return manifest.devices.some((device) => device.id === deviceId && device.userId === userId && device.dmTrustState === 'trusted' && Boolean(device.dmPublicKey) && !device.hasWrappedKeyVersions.includes(version))
-    && manifest.devices.some((device) => device.userId !== userId && device.dmTrustState === 'trusted' && device.hasWrappedKeyVersions.includes(version));
+  if (keyVersion == null || keyVersion < 1 || keyVersion > manifest.activeKeyVersion) return false;
+  if (keyVersion < manifest.activeKeyVersion && (activeDMSuite(manifest) !== 'v3' || !manifest.activeProposalId)) return false;
+  const suite = keyVersion === manifest.activeKeyVersion ? activeDMSuite(manifest) : 'v2';
+  return manifest.devices.some((device) => device.id === deviceId && device.userId === userId && device.dmTrustState === 'trusted'
+    && Boolean(device.dmPublicKey) && (suite !== 'v3' || Boolean(device.dmPqPublicKey))
+    && !device.hasWrappedKeyVersions.includes(keyVersion))
+    && manifest.devices.some((device) => device.userId !== userId && device.dmTrustState === 'trusted' && device.hasWrappedKeyVersions.includes(keyVersion));
 }
 
 // True when every device holding the active key is a hardened device whose
@@ -119,11 +185,13 @@ export function needsProofToShareDMKey(manifest: DMKeyManifest, deviceId: string
   if (keyVersion == null) return false;
   const localDevice = manifest.devices.find((device) => device.id === deviceId);
   if (!localDevice?.keyShareBlocked || !localDevice.hasWrappedKeyVersions.includes(keyVersion)) return false;
+  const suite = activeDMSuite(manifest);
   return manifest.devices.some((device) =>
     device.userId === localDevice.userId
     &&
     device.dmTrustState === 'trusted'
     && Boolean(device.dmPublicKey)
+    && (suite !== 'v3' || Boolean(device.dmPqPublicKey))
     && !device.hasWrappedKeyVersions.includes(keyVersion)
   );
 }
@@ -180,10 +248,21 @@ async function wrapSecretForDevice(secretBase64: string, recipientPublicKeyBase6
   return JSON.stringify({ v: 1, epk: bytesToBase64(ephemeralPublicKey), iv: bytesToBase64(iv), ciphertext: bytesToBase64(new Uint8Array(ciphertext)) });
 }
 
+async function wrapSecretForTarget(secret: string, device: DMKeyManifest['devices'][number],
+  conversationId: string, keyVersion: number, suite: 'v2' | 'v3') {
+  if (!device.dmPublicKey) throw new Error('The recipient device has no DM public key.');
+  if (suite === 'v3') {
+    if (!device.dmPqPublicKey) throw new Error('The recipient device must update for V3 DMs.');
+    return wrapDMSecretV3(secret, device.dmPublicKey, device.dmPqPublicKey, conversationId, keyVersion, device.id);
+  }
+  return wrapSecretForDevice(secret, device.dmPublicKey, conversationId, keyVersion);
+}
+
 async function unwrapSecret(wrapped: string, conversationId: string, keyVersion: number) {
   const payload = JSON.parse(wrapped) as { v: number; epk: string; iv: string; ciphertext: string };
+  if (payload.v === 3) return unwrapDMSecretV3(wrapped, conversationId, keyVersion);
   if (payload.v !== 1) throw new Error('Unsupported wrapped DM key version');
-  const shared = x25519.getSharedSecret(getLocalDmPrivateKey(), base64ToBytes(payload.epk));
+  const shared = x25519.getSharedSecret(requireExistingLocalDmPrivateKey(), base64ToBytes(payload.epk));
   const key = await deriveWrapKey(shared, conversationId, keyVersion);
   const opened = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: base64ToBytes(payload.iv) as BufferSource }, key, base64ToBytes(payload.ciphertext) as BufferSource);
   return bytesToBase64(new Uint8Array(opened));
@@ -191,6 +270,7 @@ async function unwrapSecret(wrapped: string, conversationId: string, keyVersion:
 
 export async function fetchDMKeyManifest(conversationId: string) {
   const res = await createAuthenticatedApi().get<DMKeyManifest>(`/api/dms/conversations/${conversationId}/key-manifest`);
+  pinManifestFloor(res.data);
   const deviceId = getLocalDeviceId();
   const localDevice = res.data.devices.find((device) => device.id === deviceId);
   logDMKeyDebug('Manifest received', {
@@ -208,7 +288,10 @@ export async function fetchDMKeyManifest(conversationId: string) {
 export async function ensureNewConversationSecret(conversationId: string): Promise<{ secret: string; keyVersion: number } | null> {
   const manifest = await fetchDMKeyManifest(conversationId);
   if (manifest.activeKeyVersion != null) return null;
-  const targets = manifest.devices.filter((device) => device.dmTrustState === 'trusted' && device.dmPublicKey);
+  const suite = canInitiateDMV3() ? 'v3' : 'v2';
+  if (suite === 'v3' && manifest.activeSuite === undefined) throw new Error('Central must be updated before this DM can start with V3 encryption.');
+  const targets = manifest.devices.filter((device) => device.dmTrustState === 'trusted' && device.dmPublicKey
+    && (suite === 'v2' || device.dmPqPublicKey));
   if (targets.length === 0) return null;
   // Gate activation on the authoritative participant list. Every participant
   // must have at least one trusted, key-bearing device, otherwise a participant
@@ -218,17 +301,19 @@ export async function ensureNewConversationSecret(conversationId: string): Promi
   const participantUserIds = manifest.participantUserIds ?? [...new Set(manifest.devices.map((device) => device.userId))];
   const readyUserIds = new Set(targets.map((device) => device.userId));
   if (!participantUserIds.every((userId) => readyUserIds.has(userId))) return null;
+  if (!targets.some((device) => device.id === getLocalDeviceId())) return null;
   const secretBytes = crypto.getRandomValues(new Uint8Array(32));
   const secret = bytesToBase64(secretBytes);
   const keyVersion = 1;
   const wrappedKeys = await Promise.all(targets.map(async (device) => ({
     deviceId: device.id,
-    wrappedConversationSecret: await wrapSecretForDevice(secret, device.dmPublicKey!, conversationId, keyVersion),
+    wrappedConversationSecret: await wrapSecretForTarget(secret, device, conversationId, keyVersion, suite),
   })));
   try {
     await createAuthenticatedApi().post(`/api/dms/conversations/${conversationId}/keys`, {
       sourceDeviceId: getLocalDeviceId(),
       keyVersion,
+      suite,
       wrappedKeys,
     });
   } catch (err) {
@@ -241,8 +326,9 @@ export async function ensureNewConversationSecret(conversationId: string): Promi
       // A conflicting vault record must fail closed instead of sending with it.
       const active = await fetchDMKeyManifest(conversationId);
       if (active.activeKeyVersion == null) throw err;
-      const winner = await fetchWrappedConversationSecretForCurrentDevice(conversationId, active.activeKeyVersion);
-      if (!winner) throw new Error('No v2 DM key available for this device');
+      const winner = await fetchWrappedConversationSecretForCurrentDevice(conversationId, active.activeKeyVersion,
+        activeDMSuite(active) ?? 'v2');
+      if (!winner) throw new Error('No DM key available for this device');
       useDMKeyHealthStore.getState().markConversationKeysUpdated(conversationId);
       return { secret: winner, keyVersion: active.activeKeyVersion };
     }
@@ -258,11 +344,16 @@ export async function loadConversationSecretForCurrentDevice(conversationId: str
   if (existing) {
     return existing;
   }
-  return fetchWrappedConversationSecretForCurrentDevice(conversationId, keyVersion);
+  const manifest = await fetchDMKeyManifest(conversationId);
+  const expectedSuite = keyVersion === manifest.activeKeyVersion ? activeDMSuite(manifest)
+    : keyVersion < (manifest.activeKeyVersion ?? 0) && manifest.activeProposalId ? 'v2' : null;
+  if (!expectedSuite) return null;
+  return fetchWrappedConversationSecretForCurrentDevice(conversationId, keyVersion, expectedSuite);
 }
 
-async function fetchWrappedConversationSecretForCurrentDevice(conversationId: string, keyVersion: number): Promise<string | null> {
-  const secret = await unwrapServerConversationSecretForCurrentDevice(conversationId, keyVersion);
+async function fetchWrappedConversationSecretForCurrentDevice(conversationId: string, keyVersion: number,
+  expectedSuite: 'v2' | 'v3'): Promise<string | null> {
+  const secret = await unwrapServerConversationSecretForCurrentDevice(conversationId, keyVersion, expectedSuite);
   if (!secret) return null;
   await saveLocalConversationSecret(conversationId, keyVersion, secret);
   logDMKeyDebug('Conversation key unwrapped and cached', { conversationId, keyVersion, deviceId: getLocalDeviceId() });
@@ -277,10 +368,11 @@ async function fetchWrappedConversationSecretForCurrentDevice(conversationId: st
 export async function fetchActiveConversationSecretForCurrentDevice(conversationId: string, keyVersion: number): Promise<string | null> {
   const manifest = await fetchDMKeyManifest(conversationId);
   if (manifest.activeKeyVersion !== keyVersion) return null;
-  return unwrapServerConversationSecretForCurrentDevice(conversationId, keyVersion);
+  return unwrapServerConversationSecretForCurrentDevice(conversationId, keyVersion, activeDMSuite(manifest) ?? undefined);
 }
 
-async function unwrapServerConversationSecretForCurrentDevice(conversationId: string, keyVersion: number): Promise<string | null> {
+async function unwrapServerConversationSecretForCurrentDevice(conversationId: string, keyVersion: number,
+  expectedSuite?: 'v2' | 'v3'): Promise<string | null> {
   const deviceId = getLocalDeviceId();
   logDMKeyDebug('Requesting wrapped conversation key', { conversationId, keyVersion, deviceId });
   let res;
@@ -304,6 +396,14 @@ async function unwrapServerConversationSecretForCurrentDevice(conversationId: st
     logDMKeyDebug('No wrapped key exists for this device', { conversationId, keyVersion, deviceId }, 'warn');
     return null;
   }
+  if (expectedSuite) {
+    let envelopeVersion: number;
+    try { envelopeVersion = (JSON.parse(wrapped.wrappedConversationSecret) as { v?: number }).v ?? 0; }
+    catch { throw new Error('Invalid DM key envelope'); }
+    if (envelopeVersion !== (expectedSuite === 'v3' ? 3 : 1)) {
+      throw new Error(`The ${expectedSuite.toUpperCase()} DM key has an incompatible envelope. This device cannot use that key.`);
+    }
+  }
   let secret;
   try {
     secret = await unwrapSecret(wrapped.wrappedConversationSecret, conversationId, keyVersion);
@@ -314,8 +414,9 @@ async function unwrapServerConversationSecretForCurrentDevice(conversationId: st
   return secret;
 }
 
-async function assertMatchesActiveServerEnvelope(conversationId: string, keyVersion: number, secret: string): Promise<void> {
-  const active = await unwrapServerConversationSecretForCurrentDevice(conversationId, keyVersion);
+async function assertMatchesActiveServerEnvelope(conversationId: string, keyVersion: number, secret: string,
+  expectedSuite?: 'v2' | 'v3'): Promise<void> {
+  const active = await unwrapServerConversationSecretForCurrentDevice(conversationId, keyVersion, expectedSuite);
   if (!active || active !== secret) {
     throw new Error('This device has a different DM key than Central. Recover the active key before sending or sharing it.');
   }
@@ -323,9 +424,21 @@ async function assertMatchesActiveServerEnvelope(conversationId: string, keyVers
 
 async function backfillMissingTrustedDeviceKeys(manifest: DMKeyManifest, secret: string) {
   if (manifest.activeKeyVersion == null) return;
+  const suite = activeDMSuite(manifest);
+  if (!suite) throw new Error('Unknown DM encryption suite');
+  const health = useDMKeyHealthStore.getState();
+  const sourceUserId = manifest.devices.find((device) => device.id === getLocalDeviceId())?.userId;
+  const pendingDeviceId = health.reverifyForPasskeyApprovedDeviceId;
+  if (sourceUserId && health.accountId === sourceUserId && pendingDeviceId
+    && health.reverifyForPasskeyApprovedConversationId === manifest.conversationId
+    && manifest.devices.some((device) => device.id === pendingDeviceId && device.userId === sourceUserId
+      && device.hasWrappedKeyVersions.includes(manifest.activeKeyVersion!))) {
+    health.clearProofRequiredForTargets([pendingDeviceId], manifest.conversationId);
+  }
   const missing = manifest.devices.filter((device) =>
     device.dmTrustState === 'trusted'
     && device.dmPublicKey
+    && (suite !== 'v3' || device.dmPqPublicKey)
     && !device.hasWrappedKeyVersions.includes(manifest.activeKeyVersion!)
     && device.userId === manifest.devices.find((source) => source.id === getLocalDeviceId())?.userId
   );
@@ -339,7 +452,7 @@ async function backfillMissingTrustedDeviceKeys(manifest: DMKeyManifest, secret:
   // A restored Central database can reuse a key version with a different
   // secret. Never distribute a cached key until this device's active envelope
   // confirms it is the one Central currently serves.
-  await assertMatchesActiveServerEnvelope(manifest.conversationId, manifest.activeKeyVersion, secret);
+  await assertMatchesActiveServerEnvelope(manifest.conversationId, manifest.activeKeyVersion, secret, suite);
   const sourceDevice = manifest.devices.find((device) => device.id === getLocalDeviceId());
   const recentlySelfApproved = missing.find((device) =>
     device.userId === sourceDevice?.userId
@@ -358,12 +471,13 @@ async function backfillMissingTrustedDeviceKeys(manifest: DMKeyManifest, secret:
   });
   const wrappedKeys = await Promise.all(missing.map(async (device) => ({
     deviceId: device.id,
-    wrappedConversationSecret: await wrapSecretForDevice(secret, device.dmPublicKey!, manifest.conversationId, manifest.activeKeyVersion!),
+    wrappedConversationSecret: await wrapSecretForTarget(secret, device, manifest.conversationId, manifest.activeKeyVersion!, suite),
   })));
   try {
     await createAuthenticatedApi().post(`/api/dms/conversations/${manifest.conversationId}/keys`, {
       sourceDeviceId: getLocalDeviceId(),
       keyVersion: manifest.activeKeyVersion,
+      suite,
       wrappedKeys,
     });
     logDMKeyDebug('Trusted-device key backfill uploaded', {
@@ -372,11 +486,11 @@ async function backfillMissingTrustedDeviceKeys(manifest: DMKeyManifest, secret:
       targetDeviceIds: missing.map((device) => device.id),
     });
     useDMKeyHealthStore.getState().setProofRequired(false);
-    useDMKeyHealthStore.getState().clearProofRequiredForTargets(missing.map((device) => device.id));
+    useDMKeyHealthStore.getState().clearProofRequiredForTargets(missing.map((device) => device.id), manifest.conversationId);
   } catch (error) {
     if (isProofRequiredError(error)) {
       useDMKeyHealthStore.getState().setProofRequired(true);
-      useDMKeyHealthStore.getState().markProofRequiredForTargets(missing.map((device) => device.id));
+      useDMKeyHealthStore.getState().markProofRequiredForTargets(missing.map((device) => device.id), manifest.conversationId);
     }
     logDMKeyError('Trusted-device key backfill upload failed', error, {
       conversationId: manifest.conversationId,
@@ -388,43 +502,85 @@ async function backfillMissingTrustedDeviceKeys(manifest: DMKeyManifest, secret:
   }
 }
 
+async function backfillHistoricalV2Keys(manifest: DMKeyManifest) {
+  if (activeDMSuite(manifest) !== 'v3' || manifest.activeKeyVersion == null || !manifest.activeProposalId) return;
+  const source = manifest.devices.find((device) => device.id === getLocalDeviceId());
+  if (!source || source.dmTrustState !== 'trusted') return;
+  for (const keyVersion of source.hasWrappedKeyVersions.filter((version) => version < manifest.activeKeyVersion!)) {
+    const missing = manifest.devices.filter((device) => device.userId === source.userId
+      && device.dmTrustState === 'trusted' && device.dmPublicKey
+      && !device.hasWrappedKeyVersions.includes(keyVersion));
+    if (!missing.length) continue;
+    const secret = await unwrapServerConversationSecretForCurrentDevice(manifest.conversationId, keyVersion, 'v2');
+    if (!secret) continue;
+    const cached = await getLocalConversationSecret(manifest.conversationId, keyVersion);
+    if (cached && cached !== secret) throw new Error('A historical DM key differs from the server envelope.');
+    const wrappedKeys = await Promise.all(missing.map(async (device) => ({
+      deviceId: device.id,
+      wrappedConversationSecret: await wrapSecretForTarget(secret, device, manifest.conversationId, keyVersion, 'v2'),
+    })));
+    await createAuthenticatedApi().post(`/api/dms/conversations/${manifest.conversationId}/keys`, {
+      sourceDeviceId: source.id, keyVersion, suite: 'v2', wrappedKeys,
+    });
+  }
+}
+
 export async function syncTrustedDeviceKeysForConversation(conversationId: string, keyVersion: number, secret: string) {
   const manifest = await fetchDMKeyManifest(conversationId);
-  if (manifest.activeKeyVersion !== keyVersion) return;
-  await backfillMissingTrustedDeviceKeys(manifest, secret);
+  if (manifest.activeKeyVersion === keyVersion) await backfillMissingTrustedDeviceKeys(manifest, secret);
+  await backfillHistoricalV2Keys(manifest);
 }
 
 export async function shareDMKeyForRecovery(request: DMKeyRecoveryRequest) {
   const manifest = await fetchDMKeyManifest(request.conversationId);
-  if (manifest.activeKeyVersion !== request.keyVersion) throw new Error('The DM key changed. Ask for recovery again.');
+  if (manifest.activeKeyVersion == null || request.keyVersion > manifest.activeKeyVersion
+    || request.keyVersion < 1 || (request.keyVersion < manifest.activeKeyVersion
+      && (activeDMSuite(manifest) !== 'v3' || !manifest.activeProposalId))) {
+    throw new Error('The DM key changed. Ask for recovery again.');
+  }
+  const suite = request.keyVersion === manifest.activeKeyVersion ? activeDMSuite(manifest) : 'v2';
+  if (!suite) throw new Error('Unknown DM encryption suite');
   const target = manifest.devices.find((device) => device.id === request.requesterDeviceId && device.userId === request.requesterUserId
-    && device.dmTrustState === 'trusted' && device.dmPublicKey);
+    && device.dmTrustState === 'trusted' && device.dmPublicKey
+    && (suite !== 'v3' || device.dmPqPublicKey));
   const source = manifest.devices.find((device) => device.id === getLocalDeviceId() && device.userId === request.approverUserId
     && device.hasWrappedKeyVersions.includes(request.keyVersion));
   if (!target || !source) throw new Error('This device cannot share the requested DM key.');
   const secret = await loadConversationSecretForCurrentDevice(request.conversationId, request.keyVersion);
   if (!secret) throw new Error('This device does not have the DM key.');
-  await assertMatchesActiveServerEnvelope(request.conversationId, request.keyVersion, secret);
-  const wrappedConversationSecret = await wrapSecretForDevice(secret, target.dmPublicKey!, request.conversationId, request.keyVersion);
+  await assertMatchesActiveServerEnvelope(request.conversationId, request.keyVersion, secret, suite);
+  const wrappedConversationSecret = await wrapSecretForTarget(secret, target, request.conversationId, request.keyVersion, suite);
   await createAuthenticatedApi().post(`/api/dms/conversations/${request.conversationId}/keys`, {
     sourceDeviceId: source.id,
     keyVersion: request.keyVersion,
+    suite,
     recoveryRequestId: request.id,
     wrappedKeys: [{ deviceId: target.id, wrappedConversationSecret }],
   });
   useDMKeyHealthStore.getState().markConversationKeysUpdated(request.conversationId);
 }
 
-export async function syncKnownConversationKeys() {
+export async function syncKnownConversationKeys(requiredConversationId?: string) {
+  const syncConversation = async (conversationId: string, required: boolean) => {
+    const manifest = await fetchDMKeyManifest(conversationId);
+    if (manifest.activeKeyVersion == null) return;
+    const secret = await getLocalConversationSecret(conversationId, manifest.activeKeyVersion);
+    if (!secret) {
+      if (required) throw new Error('This device does not have the active DM key to share.');
+      return;
+    }
+    await backfillMissingTrustedDeviceKeys(manifest, secret);
+    // Fresh proof is for sharing the active key in the open DM. Historical V2
+    // backfill can be retried in the background without failing this action.
+    if (!required) await backfillHistoricalV2Keys(manifest);
+  };
+  if (requiredConversationId) {
+    await syncConversation(requiredConversationId, true);
+    return;
+  }
   const conversations = await getAllConversations();
   logDMKeyDebug('Scanning known conversations for key backfill', { conversationCount: conversations.length });
-  await Promise.allSettled(conversations.map(async (conversation) => {
-    const manifest = await fetchDMKeyManifest(conversation.id);
-    if (manifest.activeKeyVersion == null) return;
-    const secret = await getLocalConversationSecret(conversation.id, manifest.activeKeyVersion);
-    if (!secret) return;
-    await backfillMissingTrustedDeviceKeys(manifest, secret);
-  }));
+  await Promise.allSettled(conversations.map((conversation) => syncConversation(conversation.id, false)));
 }
 
 // Full self-healing pass over every known conversation: pull this device's
@@ -444,17 +600,234 @@ export async function reconcileConversationKeys(onMissingKey?: (conversationId: 
       const secret = await loadConversationSecretForCurrentDevice(conversation.id, manifest.activeKeyVersion).catch(() => null);
       if (!secret) onMissingKey?.(conversation.id);
       else if (hadLocalSecret) await syncTrustedDeviceKeysForConversation(conversation.id, manifest.activeKeyVersion, secret);
+      else await backfillHistoricalV2Keys(manifest);
     } catch (error) {
       logDMKeyError('Key reconciliation failed for conversation', error, { conversationId: conversation.id });
     }
   }
 }
 
+function currentDMAccount() {
+  const user = useAuthStore.getState().user;
+  if (user?.accountType !== 'central') throw new Error('Sign in to Central before upgrading this DM.');
+  return { userId: user.id, deviceId: getLocalDeviceId() };
+}
+
+function assertDMAccount(expected: { userId: string; deviceId: string }) {
+  const now = currentDMAccount();
+  if (now.userId !== expected.userId || now.deviceId !== expected.deviceId) {
+    throw new Error('Account or device changed during the V3 upgrade.');
+  }
+}
+
+async function fetchV3Proposal(conversationId: string): Promise<DMV3UpgradeProposal | null> {
+  const response = await createAuthenticatedApi().get<{ proposal: DMV3UpgradeProposal | null }>(
+    `/api/dms/conversations/${conversationId}/v3-upgrade`);
+  return response.data.proposal;
+}
+
+async function verifyV3Proposal(conversationId: string, manifest: DMKeyManifest,
+  proposal: DMV3UpgradeProposal, oldSecret: string, requireCurrentRoster: boolean): Promise<string | null> {
+  if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(proposal.proposalId)
+    || !manifest.participantUserIds?.includes(proposal.proposerUserId)
+    || !Number.isSafeInteger(proposal.sourceKeyVersion)
+    || proposal.targetKeyVersion !== proposal.sourceKeyVersion + 1) {
+    throw new Error('The V3 upgrade proposal is invalid.');
+  }
+  if (requireCurrentRoster && proposal.rosterHash !== await hashDMV3Roster(manifest)) {
+    throw new Error('The trusted device list changed. Start a new V3 upgrade proposal.');
+  }
+  if (proposal.envelopesHash !== await hashDMV3Envelopes(proposal.wrappedKeys)) {
+    throw new Error('The V3 key envelopes changed.');
+  }
+  const deviceIds = proposal.wrappedKeys.map((entry) => entry.deviceId);
+  if (new Set(deviceIds).size !== deviceIds.length) throw new Error('Duplicate V3 key envelopes');
+  if (requireCurrentRoster) {
+    const trusted = manifest.devices.filter((device) => device.dmTrustState === 'trusted'
+      && device.dmPublicKey && device.dmPqPublicKey).map((device) => device.id);
+    if (trusted.length !== deviceIds.length || trusted.some((id) => !deviceIds.includes(id))) {
+      throw new Error('V3 key envelopes do not cover every V3-ready device.');
+    }
+  }
+  if (!await verifyDMV3Mac(oldSecret, dmV3ProposalTranscript(conversationId, proposal), proposal.proposalMac)) {
+    throw new Error('The V3 upgrade was not authenticated by the existing DM key.');
+  }
+  const ownEnvelope = proposal.wrappedKeys.find((entry) => entry.deviceId === getLocalDeviceId());
+  if (!ownEnvelope && requireCurrentRoster) throw new Error('This device has no V3 key envelope.');
+  if (!ownEnvelope) return null;
+  const secret = await unwrapDMSecretV3(ownEnvelope.wrappedConversationSecret, conversationId, proposal.targetKeyVersion);
+  if (await commitDMV3Secret(secret) !== proposal.keyCommitment) {
+    throw new Error('The V3 key commitment does not match this device.');
+  }
+  return secret;
+}
+
+export async function getDMV3UpgradeStatus(conversationId: string): Promise<{
+  manifest: DMKeyManifest; proposal: DMV3UpgradeProposal | null; canAccept: boolean;
+  verificationPending: boolean; error: string | null;
+}> {
+  const manifest = await fetchDMKeyManifest(conversationId);
+  if (activeDMSuite(manifest) === 'v3') {
+    try {
+      await verifyCommittedDMV3Upgrade(manifest);
+      return { manifest, proposal: null, canAccept: false,
+        verificationPending: Boolean(localStorage.getItem(`catrealm.dm-v3-verification-pending.${getLocalDeviceId()}.${conversationId}`)),
+        error: null };
+    } catch (error) {
+      return { manifest, proposal: null, canAccept: false, verificationPending: false,
+        error: error instanceof Error ? error.message : 'V3 handshake verification failed.' };
+    }
+  }
+  if (activeDMSuite(manifest) !== 'v2' || manifest.activeKeyVersion == null) {
+    return { manifest, proposal: null, canAccept: false, verificationPending: false, error: null };
+  }
+  const proposal = await fetchV3Proposal(conversationId);
+  if (!proposal || proposal.status !== 'pending') return { manifest, proposal: null, canAccept: false, verificationPending: false, error: null };
+  try {
+    if (proposal.sourceKeyVersion !== manifest.activeKeyVersion) throw new Error('The V2 DM key changed.');
+    const account = currentDMAccount();
+    const oldSecret = await loadConversationSecretForCurrentDevice(conversationId, proposal.sourceKeyVersion);
+    if (!oldSecret) throw new Error('This device needs its V2 DM key before it can approve the upgrade.');
+    await verifyV3Proposal(conversationId, manifest, proposal, oldSecret, true);
+    assertDMAccount(account);
+    return { manifest, proposal, canAccept: proposal.proposerUserId !== account.userId, verificationPending: false, error: null };
+  } catch (error) {
+    return { manifest, proposal, canAccept: false, verificationPending: false,
+      error: error instanceof Error ? error.message : 'V3 proposal could not be verified.' };
+  }
+}
+
+export async function proposeDMV3Upgrade(conversationId: string): Promise<void> {
+  if (!canInitiateDMV3()) throw new Error('V3 upgrades are unavailable in this build.');
+  const account = currentDMAccount();
+  const manifest = await fetchDMKeyManifest(conversationId);
+  if (activeDMSuite(manifest) !== 'v2' || manifest.activeKeyVersion == null) {
+    throw new Error('Only V2 DMs can start a V3 upgrade.');
+  }
+  const targets = manifest.devices.filter((device) => device.dmTrustState === 'trusted'
+    && device.dmPublicKey && device.dmPqPublicKey);
+  if (!targets.length || targets.length > 32) throw new Error('Both participants need a trusted V3-ready device.');
+  const participants = manifest.participantUserIds ?? [...new Set(targets.map((device) => device.userId))];
+  if (!participants.every((userId) => targets.some((device) => device.userId === userId))) {
+    throw new Error('Both participants need a trusted V3 device.');
+  }
+  const oldSecret = await loadConversationSecretForCurrentDevice(conversationId, manifest.activeKeyVersion);
+  if (!oldSecret) throw new Error('This device needs the V2 DM key before upgrading.');
+  const freshSecret = bytesToBase64(crypto.getRandomValues(new Uint8Array(32)));
+  const targetKeyVersion = manifest.activeKeyVersion + 1;
+  const wrappedKeys: WrappedKeyEntry[] = await Promise.all(targets.map(async (device) => ({
+    deviceId: device.id,
+    wrappedConversationSecret: await wrapDMSecretV3(freshSecret, device.dmPublicKey!, device.dmPqPublicKey!,
+      conversationId, targetKeyVersion, device.id),
+  })));
+  const proposal = {
+    proposalId: crypto.randomUUID().toLowerCase(),
+    proposerUserId: account.userId,
+    sourceKeyVersion: manifest.activeKeyVersion,
+    targetKeyVersion,
+    rosterHash: await hashDMV3Roster(manifest),
+    keyCommitment: await commitDMV3Secret(freshSecret),
+    envelopesHash: await hashDMV3Envelopes(wrappedKeys),
+    wrappedKeys,
+  };
+  const proposalMac = await signDMV3Mac(oldSecret, dmV3ProposalTranscript(conversationId, proposal));
+  assertDMAccount(account);
+  await createAuthenticatedApi().post(`/api/dms/conversations/${conversationId}/v3-upgrade`, {
+    ...proposal, proposalMac, sourceDeviceId: account.deviceId,
+  });
+}
+
+export async function acceptDMV3Upgrade(conversationId: string, proposalId: string): Promise<void> {
+  if (!canInitiateDMV3()) throw new Error('V3 upgrades are unavailable in this build.');
+  const account = currentDMAccount();
+  const manifest = await fetchDMKeyManifest(conversationId);
+  if (activeDMSuite(manifest) !== 'v2' || manifest.activeKeyVersion == null) throw new Error('This DM is no longer V2.');
+  const proposal = await fetchV3Proposal(conversationId);
+  if (!proposal || proposal.status !== 'pending' || proposal.proposalId !== proposalId
+    || proposal.proposerUserId === account.userId || proposal.sourceKeyVersion !== manifest.activeKeyVersion) {
+    throw new Error('The V3 proposal is no longer available for approval.');
+  }
+  const oldSecret = await loadConversationSecretForCurrentDevice(conversationId, proposal.sourceKeyVersion);
+  if (!oldSecret) throw new Error('This device needs the V2 DM key before approving V3.');
+  const newSecret = await verifyV3Proposal(conversationId, manifest, proposal, oldSecret, true);
+  if (!newSecret) throw new Error('This device has no V3 DM key.');
+  const acceptanceMac = await signDMV3Mac(oldSecret, dmV3AcceptanceTranscript(conversationId, proposal, account.userId));
+  assertDMAccount(account);
+  await createAuthenticatedApi().post(`/api/dms/conversations/${conversationId}/v3-upgrade/${proposalId}/accept`, {
+    sourceDeviceId: account.deviceId, acceptanceMac,
+  });
+  const committed = await fetchDMKeyManifest(conversationId);
+  if (activeDMSuite(committed) !== 'v3' || committed.activeKeyVersion !== proposal.targetKeyVersion
+    || committed.activeProposalId !== proposalId) throw new Error('The V3 upgrade did not commit.');
+  assertDMAccount(account);
+  await verifyCommittedDMV3Upgrade(committed);
+  const verifiedSecret = await getLocalConversationSecret(conversationId, proposal.targetKeyVersion);
+  if (verifiedSecret !== newSecret) throw new Error('The committed V3 DM key differs from the accepted proposal.');
+  useDMKeyHealthStore.getState().markConversationKeysUpdated(conversationId);
+}
+
+export async function cancelDMV3Upgrade(conversationId: string, proposalId: string): Promise<void> {
+  const account = currentDMAccount();
+  await createAuthenticatedApi().post(`/api/dms/conversations/${conversationId}/v3-upgrade/${proposalId}/cancel`, {
+    sourceDeviceId: account.deviceId,
+  });
+}
+
+async function verifyCommittedDMV3Upgrade(manifest: DMKeyManifest): Promise<void> {
+  if (activeDMSuite(manifest) !== 'v3' || !manifest.activeProposalId || manifest.activeKeyVersion == null) return;
+  const account = currentDMAccount();
+  const verifiedKey = `catrealm.dm-v3-verified.${account.deviceId}.${manifest.conversationId}`;
+  if (localStorage.getItem(verifiedKey)?.startsWith(`${manifest.activeProposalId}:${manifest.activeKeyVersion}:`)) return;
+  const proposal = await fetchV3Proposal(manifest.conversationId);
+  if (!proposal || proposal.status !== 'committed' || proposal.proposalId !== manifest.activeProposalId
+    || proposal.targetKeyVersion !== manifest.activeKeyVersion || !proposal.acceptorUserId || !proposal.acceptanceMac
+    || proposal.acceptorUserId === proposal.proposerUserId
+    || !manifest.participantUserIds?.includes(proposal.acceptorUserId)
+    || !manifest.participantUserIds.includes(proposal.proposerUserId)
+    || proposal.targetKeyVersion !== proposal.sourceKeyVersion + 1
+    || proposal.envelopesHash !== await hashDMV3Envelopes(proposal.wrappedKeys)) {
+    throw new Error('The committed V3 handshake could not be verified.');
+  }
+  const oldSecret = await loadConversationSecretForCurrentDevice(manifest.conversationId, proposal.sourceKeyVersion);
+  let newSecret = oldSecret
+    ? await verifyV3Proposal(manifest.conversationId, manifest, proposal, oldSecret, false)
+    : null;
+  if (oldSecret && !await verifyDMV3Mac(oldSecret,
+    dmV3AcceptanceTranscript(manifest.conversationId, proposal, proposal.acceptorUserId), proposal.acceptanceMac)) {
+    throw new Error('The V3 acceptance could not be authenticated with the V2 DM key.');
+  }
+  if (!newSecret) {
+    const ownEnvelope = proposal.wrappedKeys.find((entry) => entry.deviceId === account.deviceId);
+    newSecret = ownEnvelope
+      ? await unwrapDMSecretV3(ownEnvelope.wrappedConversationSecret, manifest.conversationId, proposal.targetKeyVersion)
+      : await unwrapServerConversationSecretForCurrentDevice(manifest.conversationId, proposal.targetKeyVersion, 'v3');
+    if (!newSecret || await commitDMV3Secret(newSecret) !== proposal.keyCommitment) {
+      throw new Error('This device received a different V3 DM key.');
+    }
+  }
+  assertDMAccount(account);
+  const pendingKey = `catrealm.dm-v3-verification-pending.${account.deviceId}.${manifest.conversationId}`;
+  if (!oldSecret) {
+    const pinned = `${proposal.proposalId}:${proposal.targetKeyVersion}:${proposal.envelopesHash}:${proposal.keyCommitment}`;
+    const existing = localStorage.getItem(pendingKey);
+    if (existing && existing !== pinned) throw new Error('The V3 handshake changed before verification.');
+    await saveLocalConversationSecret(manifest.conversationId, proposal.targetKeyVersion, newSecret);
+    localStorage.setItem(pendingKey, pinned);
+    return;
+  }
+  await saveLocalConversationSecret(manifest.conversationId, proposal.targetKeyVersion, newSecret);
+  localStorage.removeItem(pendingKey);
+  localStorage.setItem(verifiedKey,
+    `${proposal.proposalId}:${proposal.targetKeyVersion}:${proposal.envelopesHash}:${proposal.keyCommitment}:${proposal.acceptanceMac}`);
+}
+
 export async function getConversationSecretForSend(conversationId: string): Promise<{ secret: string; keyVersion: number } | null> {
   const manifest = await fetchDMKeyManifest(conversationId);
   if (manifest.activeKeyVersion != null) {
-    const secret = await unwrapServerConversationSecretForCurrentDevice(conversationId, manifest.activeKeyVersion);
-    if (!secret) throw new Error('No v2 DM key available for this device');
+    await verifyCommittedDMV3Upgrade(manifest);
+    const secret = await unwrapServerConversationSecretForCurrentDevice(conversationId, manifest.activeKeyVersion,
+      activeDMSuite(manifest) ?? undefined);
+    if (!secret) throw new Error('No DM key available for this device');
     const cached = await getLocalConversationSecret(conversationId, manifest.activeKeyVersion);
     if (cached && cached !== secret) {
       throw new Error('This device has a different DM key than Central. Recover the active key before sending.');

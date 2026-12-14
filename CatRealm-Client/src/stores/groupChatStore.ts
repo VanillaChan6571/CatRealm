@@ -17,6 +17,7 @@ export const useGroupChatStore = create<GroupChatState>((set, get) => ({
   reset: () => set({
     groups: [],
     activeGroupId: null,
+    groupViewOpen: false,
     groupDetailsById: {},
     groupKeysById: {},
     messagesByGroupId: {},

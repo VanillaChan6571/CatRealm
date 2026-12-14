@@ -130,9 +130,7 @@ export function TabletChannelSidebar({ serverId, channelId }: { serverId: string
   return (
     <View style={[styles.paneStack, { marginTop: insets.top }]}>
         <Animated.View style={[styles.tabletPaneLayer, channelsPaneStyle]} pointerEvents={serverDrawerOpen ? 'none' : 'auto'}>
-          <Pressable
-            haptic
-            onPress={() => setServerDrawerOpen(true)}
+          <View
             style={[
               styles.tabletServerHeader,
               { borderBottomColor: theme.colors.lineSoft, backgroundColor: theme.colors.bgElev1 },
@@ -143,12 +141,21 @@ export function TabletChannelSidebar({ serverId, channelId }: { serverId: string
             ) : null}
             <View style={styles.tabletServerBannerScrim} />
             <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', zIndex: 1 }}>
-              <Text variant="subtitle" style={[styles.tabletServerTitle, { flex: 1 }]} numberOfLines={1}>
-                {server?.name ?? t('servers.defaultServerName')}
-              </Text>
-              <ChevronDown size={16} color="#ffffff" />
+              <Pressable
+                haptic
+                accessibilityLabel={`${server?.name ?? t('servers.defaultServerName')} settings`}
+                onPress={() => router.push({ pathname: '/server/[serverId]/settings', params: { serverId } })}
+                style={{ flex: 1 }}
+              >
+                <Text variant="subtitle" style={styles.tabletServerTitle} numberOfLines={1}>
+                  {server?.name ?? t('servers.defaultServerName')}
+                </Text>
+              </Pressable>
+              <Pressable haptic accessibilityLabel={t('chat.serversTab')} onPress={() => setServerDrawerOpen(true)}>
+                <ChevronDown size={16} color="#ffffff" />
+              </Pressable>
             </View>
-          </Pressable>
+          </View>
           <Text variant="subtitle" style={styles.tabletPaneTitle}>{t('chat.channelsTab')}</Text>
           <FlatList
             data={groupedChannels}

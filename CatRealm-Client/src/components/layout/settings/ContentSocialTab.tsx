@@ -8,7 +8,7 @@ import { useDMStore } from '../../../stores/dmStore';
 import { useMessageStore } from '../../../stores/messageStore';
 import { resolveAvatarUrl } from '../../../utils/avatar';
 import { AUTH_BASE } from '../../../lib/authApi';
-import { RADIO_TRACK_TITLE, RADIO_TRACK_URL } from '../../../lib/catRealmRadio';
+import { RADIO_STATIONS, radioStationUrls } from '../../../lib/catRealmRadio';
 import { clearRadioCache, getRadioCacheBytes } from '../../../lib/radioCache';
 import { LOCKED_ALLOWED_DOMAINS, normalizeAllowedDomain } from '../../../utils/domainAllowlist';
 
@@ -587,21 +587,28 @@ function CacheTreeNode({ category, imgBust }: { category: CacheCategory; imgBust
 }
 
 function RadioCacheRow() {
-  const [bytes, setBytes] = useState<number | null>(null);
+  // Saved size per station title; empty until something is saved.
+  const [saved, setSaved] = useState<Array<{ title: string; bytes: number }>>([]);
   const [removing, setRemoving] = useState(false);
 
   useEffect(() => {
     let cancelled = false;
-    void getRadioCacheBytes(RADIO_TRACK_URL).then((b) => { if (!cancelled) setBytes(b); });
+    void Promise.all(RADIO_STATIONS.map(async (station) => ({
+      title: station.title,
+      bytes: await getRadioCacheBytes(radioStationUrls(station)[0]),
+    }))).then((rows) => {
+      if (!cancelled) setSaved(rows.filter((row): row is { title: string; bytes: number } => row.bytes != null));
+    });
     return () => { cancelled = true; };
   }, []);
 
   const handleRemove = useCallback(async () => {
     setRemoving(true);
     await clearRadioCache();
-    setBytes(null);
+    setSaved([]);
     setRemoving(false);
   }, []);
+  const bytes = saved.length > 0 ? saved.reduce((sum, row) => sum + row.bytes, 0) : null;
 
   return (
     <div className="flex items-center gap-3 px-4 py-3 border border-border rounded-lg bg-bg-hover/30">
@@ -609,8 +616,8 @@ function RadioCacheRow() {
         <p className="text-sm font-semibold text-text-primary">CatRealm Radio</p>
         <p className="text-xs text-text-muted">
           {bytes != null
-            ? `${RADIO_TRACK_TITLE} is saved on this device (${Math.round(bytes / 1024 / 1024)} MB), so it plays without streaming.`
-            : `Not saved yet. ${RADIO_TRACK_TITLE} downloads in the background after a minute of listening.`}
+            ? `${saved.map((row) => `${row.title} (${Math.round(row.bytes / 1024 / 1024)} MB)`).join(' and ')} ${saved.length === 1 ? 'is' : 'are'} saved on this device, so ${saved.length === 1 ? 'it plays' : 'they play'} without streaming.`
+            : 'Not saved yet. A station downloads in the background after a minute of listening.'}
         </p>
       </div>
       {bytes != null && (

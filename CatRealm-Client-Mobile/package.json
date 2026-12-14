@@ -1,6 +1,6 @@
 {
   "name": "catrealm-client-mobile",
-  "version": "1.9.8-mobile",
+  "version": "1.9.9-mobile",
   "private": true,
   "license": "AGPL-3.0-or-later",
   "description": "Official CatRealm mobile client (iOS + Android, Expo + React Native).",
@@ -27,6 +27,7 @@
     "@livekit/react-native-expo-plugin": "^1.0.3",
     "@livekit/react-native-webrtc": "144.2.0",
     "@noble/curves": "^2.2.0",
+    "@noble/post-quantum": "0.7.1",
     "@react-native-async-storage/async-storage": "2.2.0",
     "@react-native-community/slider": "5.2.1",
     "@react-native-masked-view/masked-view": "0.3.2",
@@ -35,7 +36,7 @@
     "@stablelib/hmac": "^2.0.1",
     "@stablelib/pbkdf2": "^2.0.1",
     "@stablelib/sha256": "^2.0.1",
-    "axios": "^1.7.7",
+    "axios": "1.22.0",
     "babel-plugin-module-resolver": "^5.0.3",
     "eld": "^2.1.0",
     "emojibase": "^17.0.0",
@@ -121,7 +122,7 @@
       "^eld/extrasmall$": "<rootDir>/node_modules/eld/src/entries/static.extrasmall.js"
     },
     "transformIgnorePatterns": [
-      "/node_modules/(?!(.pnpm|react-native|@react-native|@react-native-community|expo|@expo|@expo-google-fonts|react-navigation|@react-navigation|@sentry/react-native|@stablelib|native-base|standard-navigation|eld))",
+      "/node_modules/(?!(.pnpm|react-native|@react-native|@react-native-community|expo|@expo|@expo-google-fonts|react-navigation|@react-navigation|@sentry/react-native|@stablelib|@noble|native-base|standard-navigation|eld))",
       "/node_modules/react-native-reanimated/plugin/",
       "/node_modules/@react-native/babel-preset/"
     ]

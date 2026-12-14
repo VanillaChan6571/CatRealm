@@ -117,8 +117,15 @@ function DevicesSection() {
     setLoading(true);
     setError(null);
     try {
+      const currentDevice = devices.find((device) => device.id === currentDeviceId);
+      const actorDeviceId = currentDevice?.dmTrustState === 'trusted' && !currentDevice.revokedAt
+        ? currentDeviceId
+        : undefined;
       await runWithProofRetry(async () => {
-        await createAuthenticatedApi().post(`/api/devices/${revokeId}/revoke`, { totpCode, actorDeviceId: currentDeviceId });
+        await createAuthenticatedApi().post(`/api/devices/${revokeId}/revoke`, {
+          totpCode,
+          ...(actorDeviceId ? { actorDeviceId } : {}),
+        });
       });
       setDevices((prev) => prev.map((d) => d.id === revokeId ? {
         ...d,

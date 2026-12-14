@@ -9,6 +9,8 @@
     "windows": {
       "nsis": {
         "installMode": "currentUser",
+        "template": "installer/installer.nsi",
+        "installerHooks": "installer/hooks.nsh",
         "installerIcon": "icons/icon.ico",
         "headerImage": "installer/installer-header.bmp",
         "sidebarImage": "installer/installer-sidebar.bmp"

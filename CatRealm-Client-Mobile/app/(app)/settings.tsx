@@ -65,6 +65,7 @@ import { getCacheSize, getCacheScopeBreakdown, getCacheScopeFiles, clearCacheSco
 import { secureStorage, StorageKeys } from '@/lib/storage';
 import { getLocalDeviceId, registerCurrentDevice } from '@/lib/deviceIdentity';
 import { approveSurvivingDevice } from '@/lib/approveSurvivingDevice';
+import { revokeCentralDevice } from '@/lib/revokeCentralDevice';
 import {
   clearLatestNotificationPreviewDiagnostic,
   getLatestNotificationPreviewDiagnostic,
@@ -2282,6 +2283,10 @@ function AccountDevicesSection() {
   const [renameId, setRenameId] = useState<string | null>(null);
   const [renameDraft, setRenameDraft] = useState('');
   const [renaming, setRenaming] = useState(false);
+  const [revokeId, setRevokeId] = useState<string | null>(null);
+  const [revokeCode, setRevokeCode] = useState('');
+  const [revokingId, setRevokingId] = useState<string | null>(null);
+  const [showRemovedDevices, setShowRemovedDevices] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [pushDiagnostic, setPushDiagnostic] = useState<NotificationPreviewDiagnostic | null>(null);
   const [pushReadiness, setPushReadiness] = useState<NotificationPreviewLocalReadiness | null>(null);
@@ -2350,6 +2355,46 @@ function AccountDevicesSection() {
     }
   }, [renameId, renameDraft, t]);
 
+  const removeDevice = useCallback(async () => {
+    const targetId = revokeId;
+    if (!targetId || targetId === currentDeviceId || !/^\d{6}$/.test(revokeCode)) return;
+    const currentDevice = devices.find((device) => device.id === currentDeviceId);
+    const trustedActorId = currentDevice?.dmTrustState === 'trusted' && !currentDevice.revokedAt
+      ? currentDevice.id
+      : null;
+    setRevokingId(targetId);
+    setError(null);
+    try {
+      const trustRefreshed = await revokeCentralDevice(targetId, revokeCode, trustedActorId);
+      setDevices((previous) => previous.map((device) => device.id === targetId ? {
+        ...device,
+        dmTrustState: 'revoked' as const,
+        revokedAt: Math.floor(Date.now() / 1000),
+        pushCapable: false,
+      } : device));
+      setRevokeId(null);
+      setRevokeCode('');
+      setShowRemovedDevices(false);
+      if (!trustRefreshed) {
+        setError(t('settings.deviceTrustRefreshFailed'));
+      } else {
+        try {
+          const response = await createAuthenticatedApi().get<{ devices: MobileUserDevice[] }>('/api/devices');
+          setDevices(response.data.devices);
+        } catch {
+          setError(t('settings.deviceTrustRefreshFailed'));
+        }
+      }
+    } catch (err) {
+      if (err instanceof Error && err.message === 'Account changed.') return;
+      setError(axios.isAxiosError(err)
+        ? (err.response?.data?.error ?? t('settings.deviceRemoveFailed'))
+        : (err instanceof Error ? err.message : t('settings.deviceRemoveFailed')));
+    } finally {
+      setRevokingId(null);
+    }
+  }, [revokeId, currentDeviceId, revokeCode, devices, t]);
+
   const approveThisDeviceWithPasskey = useCallback(async (deviceId: string) => {
     setSelfApprovingId(deviceId);
     setError(null);
@@ -2394,6 +2439,11 @@ function AccountDevicesSection() {
     await clearLatestNotificationPreviewDiagnostic();
     setPushDiagnostic(null);
   }, []);
+
+  const removedDeviceCount = devices.filter((device) => Boolean(device.revokedAt) || device.dmTrustState === 'revoked').length;
+  const visibleDevices = showRemovedDevices
+    ? devices
+    : devices.filter((device) => !device.revokedAt && device.dmTrustState !== 'revoked');
 
   if (user?.accountType !== 'central') return null;
 
@@ -2480,12 +2530,14 @@ function AccountDevicesSection() {
             </View>
           ) : null}
         </View>
-        {loaded && devices.length === 0 ? (
+        {loaded && visibleDevices.length === 0 ? (
           <View style={[styles.row, { borderTopWidth: StyleSheet.hairlineWidth, borderTopColor: theme.colors.lineSoft }]}>
-            <Text variant="bodySmall" color={theme.colors.text3}>{t('settings.noDevices')}</Text>
+            <Text variant="bodySmall" color={theme.colors.text3}>
+              {removedDeviceCount > 0 ? t('settings.noActiveDevices') : t('settings.noDevices')}
+            </Text>
           </View>
         ) : null}
-        {devices.map((device, index) => {
+        {visibleDevices.map((device, index) => {
           const current = device.id === currentDeviceId;
           const revoked = Boolean(device.revokedAt);
           const canSelfApproveWithPasskey = current && device.dmTrustState === 'untrusted';
@@ -2528,6 +2580,21 @@ function AccountDevicesSection() {
                         <Pencil size={14} color={theme.colors.text3} />
                       </Pressable>
                     )}
+                    {!current && !revoked ? (
+                      <Pressable
+                        haptic
+                        onPress={() => {
+                          setError(null);
+                          setRevokeCode('');
+                          setRevokeId((selected) => selected === device.id ? null : device.id);
+                        }}
+                        disabled={revokingId !== null}
+                        accessibilityLabel={t('settings.removeDevice')}
+                        hitSlop={8}
+                      >
+                        <Trash2 size={14} color={theme.colors.danger} />
+                      </Pressable>
+                    ) : null}
                   </View>
                 )}
                 <Text variant="bodySmall" color={revoked ? theme.colors.danger : device.dmTrustState === 'trusted' ? theme.colors.accent : theme.colors.text3}>
@@ -2536,6 +2603,44 @@ function AccountDevicesSection() {
                 <Text variant="bodySmall" color={theme.colors.text3}>
                   {t('settings.lastActive')} {new Date(device.lastSeenAt * 1000).toLocaleString()}
                 </Text>
+                {revokeId === device.id ? (
+                  <View style={{ gap: 8, marginTop: 8 }}>
+                    <Text variant="bodySmall" color={theme.colors.text2}>
+                      {t('settings.removeDeviceWarning', { name: device.deviceName })}
+                    </Text>
+                    <TextInput
+                      accessibilityLabel={t('settings.removeDeviceCode')}
+                      keyboardType={oneTimeCodeKeyboardType}
+                      textContentType="oneTimeCode"
+                      value={revokeCode}
+                      onChangeText={setRevokeCode}
+                      maxLength={6}
+                      placeholder={t('settings.removeDeviceCode')}
+                      placeholderTextColor={theme.colors.text3}
+                      style={{ color: theme.colors.text, borderColor: theme.colors.lineSoft, borderWidth: 1, borderRadius: 8, padding: 8 }}
+                    />
+                    <View style={{ flexDirection: 'row', gap: 8 }}>
+                      <Pressable
+                        haptic
+                        onPress={() => { setRevokeId(null); setRevokeCode(''); }}
+                        disabled={revokingId === device.id}
+                        style={[styles.smallActionBtn, { borderColor: theme.colors.lineSoft }]}
+                      >
+                        <Text variant="bodySmall" color={theme.colors.text2}>{t('common.cancel')}</Text>
+                      </Pressable>
+                      <Pressable
+                        haptic
+                        onPress={() => void removeDevice()}
+                        disabled={revokingId === device.id || !/^\d{6}$/.test(revokeCode)}
+                        style={[styles.smallActionBtn, { borderColor: theme.colors.danger }]}
+                      >
+                        <Text variant="bodySmall" color={theme.colors.danger}>
+                          {revokingId === device.id ? t('settings.removingDevice') : t('common.remove')}
+                        </Text>
+                      </Pressable>
+                    </View>
+                  </View>
+                ) : null}
                 {canSelfApproveWithPasskey ? (
                   <>
                   <Text variant="bodySmall" color={theme.colors.text2} style={{ marginTop: 8 }}>
@@ -2577,6 +2682,17 @@ function AccountDevicesSection() {
             </View>
           );
         })}
+        {removedDeviceCount > 0 ? (
+          <Pressable
+            haptic
+            onPress={() => setShowRemovedDevices((shown) => !shown)}
+            style={[styles.row, { borderTopWidth: StyleSheet.hairlineWidth, borderTopColor: theme.colors.lineSoft }]}
+          >
+            <Text variant="bodySmall" color={theme.colors.text2}>
+              {showRemovedDevices ? t('settings.hideRemovedDevices') : t('settings.showRemovedDevices', { count: removedDeviceCount })}
+            </Text>
+          </Pressable>
+        ) : null}
       </View>
     </>
   );

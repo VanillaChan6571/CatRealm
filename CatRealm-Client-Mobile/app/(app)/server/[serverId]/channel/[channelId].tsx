@@ -9,6 +9,7 @@ import { View, FlatList, StyleSheet, ActivityIndicator, Keyboard, KeyboardAvoidi
 import Animated, { runOnJS, useAnimatedStyle, useSharedValue, withTiming } from 'react-native-reanimated';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { useComposerKeyboardInset } from '@/hooks/useComposerKeyboardInset';
+import { AnimatedTypingBar } from '@/components/AnimatedTypingBar';
 import { dismissKeyboard } from '@/lib/dismissKeyboard';
 import { useFocusEffect } from "expo-router/react-navigation";
 import { useLocalSearchParams, useRouter } from 'expo-router';
@@ -48,12 +49,24 @@ import { debugLog, debugTap } from '@/lib/debugLog';
 import { clearImageMemoryCache } from '@/lib/imageCache';
 import { hideReportedAttachments, hideReportedLinks, reportableSafetyArtifacts, safetyHiddenArtifactKeys } from '@/lib/safetyReporting';
 import { useTopBarPadding } from '@/hooks/useTopBarPadding';
+import { captureAccountSession } from '@/lib/accountSession';
 
 const EMPTY_CHANNELS: Channel[] = [];
 const EMPTY_CATEGORIES: { id: string; name: string; position: number }[] = [];
 const EMPTY_MESSAGES: Message[] = [];
 const EMPTY_TYPING_USERS: string[] = [];
 const EMPTY_MEMBERS: OnlineUser[] = [];
+type PendingChannelMessage = {
+  id: string;
+  content: string;
+  attachmentCount: number;
+  status: 'awaiting' | 'unconfirmed';
+  localPending: true;
+};
+
+function isPendingChannelMessage(message: Message | PendingChannelMessage): message is PendingChannelMessage {
+  return 'localPending' in message;
+}
 // Each channel is its own screen, so the tablet right pane would otherwise start at its final
 // state and never animate on a channel change. The next screen starts from where this one was.
 let lastTabletPaneShown: boolean | null = null;
@@ -324,6 +337,8 @@ function ChannelScreen() {
   const presenceOnlineUsers = usePresenceStore((s) => s.onlineUsers);
   const presenceAllMembers = usePresenceStore((s) => s.allMembers);
   const activeServerId = useServerStore((s) => s.activeServerId);
+  const realmChannelSyncPending = useServerStore((s) => s.realmChannelSyncPending);
+  const realmChannelSyncFailed = useServerStore((s) => s.realmChannelSyncFailed);
   const setActiveServer = useServerStore((s) => s.setActiveServer);
   const server = useMemo(
     () => (serverId ? servers.find((entry) => entry.id === serverId) : undefined),
@@ -338,18 +353,28 @@ function ChannelScreen() {
     [categoriesByServer, serverId],
   );
   const channel = channels.find((c) => c.id === channelId);
+  const [boardSwipePosition, setBoardSwipePosition] = useState<{ channelId: string; atLeftEdge: boolean } | null>(null);
   // Tracker and Board channels have no message stream; they render their own views.
   const isWorkChannel = channel?.type === 'tracker' || channel?.type === 'board';
   const onlineMembers = serverId ? presenceOnlineUsers : EMPTY_MEMBERS;
 
-  const messages = useMessageStore((s) => s.byChannel[channelId] ?? EMPTY_MESSAGES);
+  const messages = useMessageStore((s) => channel && realmChannelSyncPending !== serverId
+    && realmChannelSyncFailed !== serverId ? (s.byChannel[channelId] ?? EMPTY_MESSAGES) : EMPTY_MESSAGES);
+  const [pendingMessages, setPendingMessages] = useState<PendingChannelMessage[]>([]);
+  const sendInFlightRef = useRef(false);
+  const [sendInFlight, setSendInFlight] = useState(false);
+  useEffect(() => {
+    setPendingMessages((current) => {
+      const remaining = current.filter((pending) => !messages.some((message) => message.client_nonce === pending.id));
+      return remaining.length === current.length ? current : remaining;
+    });
+  }, [messages]);
   const earliestId = useMessageStore((s) => s.earliestId[channelId] ?? null);
   const hasMore = useMessageStore((s) => s.hasMore[channelId] ?? true);
   const loading = useMessageStore((s) => s.loading[channelId] ?? false);
   const loadingOlder = useMessageStore((s) => s.loadingOlder[channelId] ?? false);
   const typingUsers = useMessageStore((s) => s.typingByChannel[channelId] ?? EMPTY_TYPING_USERS);
   const fetchMessages = useMessageStore((s) => s.fetchMessages);
-  const sendMessage = useMessageStore((s) => s.sendMessage);
   const requestEdit = useMessageStore((s) => s.requestEdit);
   const requestDelete = useMessageStore((s) => s.requestDelete);
 
@@ -407,7 +432,7 @@ function ChannelScreen() {
   const [tabletRightPaneMode, setTabletRightPaneMode] = useState<'members' | 'threads' | 'pins'>('members');
   const [secureModeLockedFallback, setSecureModeLockedFallback] = useState(false);
   const createThreadMessageRef = useRef<Message | null>(null);
-  const flatListRef = useRef<FlatList<Message>>(null);
+  const flatListRef = useRef<FlatList<Message | PendingChannelMessage>>(null);
   const lastSnapshotLogAtRef = useRef(0);
   const lastScrollOldRef = useRef(false);
   const warpingToCurrentRef = useRef(false);
@@ -426,13 +451,16 @@ function ChannelScreen() {
   }));
 
   const fetchChannelMessages = useCallback((before?: string) => {
+    if (!channel || activeServerId !== serverId || realmChannelSyncPending === serverId
+      || realmChannelSyncFailed === serverId) return;
     if (selfUser?.accountType === 'central') {
       if (!server?.url || !server.token) return;
       void fetchMessages(channelId, before, { serverUrl: server.url, token: server.token });
       return;
     }
     void fetchMessages(channelId, before);
-  }, [channelId, fetchMessages, selfUser?.accountType, server?.token, server?.url]);
+  }, [channelId, fetchMessages, selfUser?.accountType, server?.token, server?.url,
+    channel, activeServerId, serverId, realmChannelSyncPending, realmChannelSyncFailed]);
 
   // A non-empty cache may contain only live socket messages, not history.
   // Fetch the latest page on entry and again when realm credentials arrive.
@@ -503,11 +531,17 @@ function ChannelScreen() {
       channelId,
       messagesCount: messages.length,
     });
-    if (serverId) void setActiveServer(serverId);
+    // Navigating between channels of a verified Realm keeps its socket live.
+    // Explicit Realm opens and retries still run the preference check.
+    if (serverId && useServerStore.getState().activeServerId !== serverId) void setActiveServer(serverId);
     if (serverId && channelId) setLastChannelForServer(serverId, channelId);
     setActiveChannelId(channelId);
     setActiveChannelInStore(channelId);
-    getSocket()?.emit('channel:join', channelId);
+    if (channel && channelServerUrl && useServerStore.getState().activeServerId === serverId
+      && useServerStore.getState().realmChannelSyncPending !== serverId
+      && useServerStore.getState().realmChannelSyncFailed !== serverId) {
+      getSocket(channelServerUrl)?.emit('channel:join', channelId);
+    }
     return () => {
       debugLog('ChannelScreen', 'unmount-leave', { channelId });
       clearTimeout(typingTimerRef.current);
@@ -520,7 +554,9 @@ function ChannelScreen() {
 
   // A forum list only previews posts. Reading the list must not mark its posts read.
   useEffect(() => {
-    if (!channel || channel.type === 'forum') return;
+    if (!channel || channel.type === 'forum' || activeServerId !== serverId
+      || realmChannelSyncPending === serverId || realmChannelSyncFailed === serverId) return;
+    const session = captureAccountSession();
     resetChannelCounts(channelId);
     if (selfUser?.accountType === 'central' && channelServerUrl) {
       void createAuthenticatedApi().post('/api/notifications/read-stream', {
@@ -529,8 +565,9 @@ function ChannelScreen() {
     }
     const readAuth = channelServerUrl ? { serverUrl: channelServerUrl, token: server?.token } : null;
     if (readAuth) markRealmChannelRead(readAuth, channelId);
-    return () => { if (readAuth) markRealmChannelRead(readAuth, channelId); };
-  }, [channel?.type, channelId, channelServerUrl, server?.token, selfUser?.accountType, resetChannelCounts]);
+    return () => { if (readAuth && session.isSameSession()) markRealmChannelRead(readAuth, channelId); };
+  }, [channel?.type, channelId, channelServerUrl, server?.token, selfUser?.accountType, resetChannelCounts,
+    activeServerId, serverId, realmChannelSyncPending, realmChannelSyncFailed]);
 
   useFocusEffect(
     useCallback(() => {
@@ -556,7 +593,9 @@ function ChannelScreen() {
   const handleChangeText = (text: string) => {
     debugLog('ChannelScreen', 'composer:change', { channelId, length: text.length });
     setDraft(channelId, text);
-    const socket = getSocket();
+    const socket = channelServerUrl && channel && activeServerId === serverId
+      && realmChannelSyncPending !== serverId && realmChannelSyncFailed !== serverId
+      ? getSocket(channelServerUrl) : null;
     if (socket) {
       clearTimeout(typingTimerRef.current);
       if (!text.trim()) {
@@ -590,30 +629,67 @@ function ChannelScreen() {
       hasAttachment: Boolean(attachments?.length),
       hasReply: Boolean(replyToMessage),
     });
-    if (!text && !attachments?.length) return;
-    const socket = getSocket();
-    if (replyToMessage) {
-      socket?.emit('message:send', {
-        channelId,
-        content: text,
-        attachments: attachments?.map((attachment) => ({
-          url: attachment.url,
-          mime: attachment.mime,
-          size: attachment.size,
-          ...(attachment.thumbnailUrl ? { thumbnailUrl: attachment.thumbnailUrl } : {}),
-        })) ?? [],
-        nsfwTags: attachments?.some((attachment) => attachment.isNsfw) ? ['nsfw'] : [],
-        replyToId: replyToMessage.id,
-        voice_expires_at: options?.voiceExpiresAt ?? null,
-      });
-    } else {
-      sendMessage(channelId, text, attachments, options?.voiceExpiresAt);
+    if ((!text && !attachments?.length) || sendInFlightRef.current) return false;
+    const socket = channelServerUrl && channel && activeServerId === serverId
+      && realmChannelSyncPending !== serverId && realmChannelSyncFailed !== serverId
+      ? getSocket(channelServerUrl) : null;
+    if (!socket?.connected) {
+      Alert.alert('Message not sent', 'Reconnect to this realm and try again.');
+      return false;
     }
+    sendInFlightRef.current = true;
+    setSendInFlight(true);
+    const nonce = `mobile-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+    setPendingMessages((current) => [...current, {
+      id: nonce,
+      content: text,
+      attachmentCount: attachments?.length ?? 0,
+      status: 'awaiting',
+      localPending: true,
+    }]);
+    setHistoryHeadId(null);
+    flatListRef.current?.scrollToOffset({ offset: 0, animated: true });
+    const payload = {
+      channelId,
+      content: text,
+      attachments: attachments?.map((attachment) => ({
+        url: attachment.url,
+        mime: attachment.mime,
+        size: attachment.size,
+        ...(attachment.thumbnailUrl ? { thumbnailUrl: attachment.thumbnailUrl } : {}),
+      })) ?? [],
+      nsfwTags: attachments?.some((attachment) => attachment.isNsfw) ? ['nsfw'] : [],
+      ...(replyToMessage ? { replyToId: replyToMessage.id } : {}),
+      voice_expires_at: options?.voiceExpiresAt ?? null,
+      client_nonce: nonce,
+    };
     setReplyToMessage(null);
     clearDraft(channelId);
     socket?.emit('typing:stop', { channelId });
     clearTimeout(typingTimerRef.current);
     typingActiveRef.current = false;
+    let timedOut = false;
+    const timeout = setTimeout(() => {
+      timedOut = true;
+      setPendingMessages((current) => current.map((message) => message.id === nonce ? { ...message, status: 'unconfirmed' } : message));
+      sendInFlightRef.current = false;
+      setSendInFlight(false);
+    }, 15000);
+    socket.emit('message:send', payload, (ack: { status?: string; error?: string }) => {
+      clearTimeout(timeout);
+      if (ack?.status === 'ok') {
+        setPendingMessages((current) => current.filter((message) => message.id !== nonce));
+      } else {
+        setPendingMessages((current) => current.filter((message) => message.id !== nonce));
+        if (!timedOut && !useChannelStore.getState().drafts[channelId]?.text) setDraft(channelId, text);
+        Alert.alert('Message not sent', ack?.error ?? 'Please try again.');
+      }
+      if (!timedOut) {
+        sendInFlightRef.current = false;
+        setSendInFlight(false);
+      }
+    });
+    return true;
   };
 
   const handleAvatarPress = useCallback((userId: string) => {
@@ -631,7 +707,9 @@ function ChannelScreen() {
 
   const handleToggleReaction = useCallback((messageId: string, emoji: string) => {
     if (!canReact) return;
-    const socket = getSocket();
+    const socket = channelServerUrl && channel && activeServerId === serverId
+      && realmChannelSyncPending !== serverId && realmChannelSyncFailed !== serverId
+      ? getSocket(channelServerUrl) : null;
     if (!socket?.connected) {
       Alert.alert(t('common.error'), t('chat.reactionFailed'));
       return;
@@ -644,8 +722,11 @@ function ChannelScreen() {
   const handleScroll = useCallback((event: { nativeEvent: { contentOffset: { y: number } } }) => {
     const offsetY = event.nativeEvent.contentOffset.y;
     const distanceFromLatest = Math.abs(offsetY);
-    if (warpingToCurrentRef.current && distanceFromLatest < 50) {
+    if (distanceFromLatest < 50) {
       warpingToCurrentRef.current = false;
+      // Scrolling back to the newest message should release the history anchor
+      // just like tapping Warp To Current does.
+      setHistoryHeadId(null);
     } else if (!warpingToCurrentRef.current && distanceFromLatest > 100) {
       setHistoryHeadId((current) => current ?? newestMessageIdRef.current);
     }
@@ -684,6 +765,10 @@ function ChannelScreen() {
     return visible;
   }, [messages, historyHeadId]);
   const showOldMessagesBanner = isScrollingOld || Boolean(historyHeadId && messages[messages.length - 1]?.id !== historyHeadId);
+  const renderedMessages = useMemo<(Message | PendingChannelMessage)[]>(
+    () => historyHeadId ? displayMessages : [[...pendingMessages].reverse(), displayMessages].flat(),
+    [displayMessages, historyHeadId, pendingMessages],
+  );
 
   const typingText =
     typingUsers.length === 0
@@ -705,8 +790,20 @@ function ChannelScreen() {
   const selfUserId = selfUser?.id;
 
   const renderItem = useCallback(
-    ({ item, index }: { item: Message; index: number }) => {
-      const prev = displayMessages[index + 1] ?? null;
+    ({ item, index }: { item: Message | PendingChannelMessage; index: number }) => {
+      if (isPendingChannelMessage(item)) {
+        return (
+          <View style={[styles.pendingMessage, { backgroundColor: theme.colors.bgElev2, borderColor: theme.colors.lineSoft }]}>
+            <Text variant="caption" color={theme.colors.text3} style={{ fontWeight: '600', marginBottom: 4 }}>
+              {item.status === 'awaiting' ? 'Awaiting arrival completion' : 'Arrival unconfirmed — check this channel before retrying'}
+            </Text>
+            {item.content ? <Text variant="body" color={theme.colors.text3}>{item.content}</Text> : null}
+            {item.attachmentCount > 0 ? <Text variant="caption" color={theme.colors.text3}>📎 {item.attachmentCount} attachment{item.attachmentCount === 1 ? '' : 's'}</Text> : null}
+          </View>
+        );
+      }
+      const next = renderedMessages[index + 1] ?? null;
+      const prev = next && !isPendingChannelMessage(next) ? next : null;
       const hiddenKeys = new Set([...(locallyHiddenSafetyKeys[item.id] ?? []), ...safetyHiddenArtifactKeys(item.safety_artifacts)]);
       const visibleItem = hiddenKeys.size ? {
         ...item,
@@ -734,7 +831,7 @@ function ChannelScreen() {
         </SwipeableMessageRow>
       );
     },
-    [displayMessages, selfUserId, channelServerUrl, expressionLookup, pinnedMessageIds, handleAvatarPress, handleMessageLongPress, handleToggleReaction, canReact, setChannelsSheetOpen, locallyHiddenSafetyKeys],
+    [renderedMessages, selfUserId, channelServerUrl, expressionLookup, pinnedMessageIds, handleAvatarPress, handleMessageLongPress, handleToggleReaction, canReact, setChannelsSheetOpen, locallyHiddenSafetyKeys, theme.colors.bgElev2, theme.colors.lineSoft, theme.colors.text3],
   );
 
 
@@ -841,6 +938,23 @@ function ChannelScreen() {
       cancelled = true;
     };
   }, [channelServerUrl]);
+
+  if (realmChannelSyncPending === serverId || realmChannelSyncFailed === serverId) {
+    return (
+      <View style={{ flex: 1, backgroundColor: theme.colors.bgApp, paddingTop: insets.top, alignItems: 'center', justifyContent: 'center', paddingHorizontal: 24 }}>
+        <Text variant="body" color={theme.colors.text3}>
+          {realmChannelSyncFailed === serverId
+            ? t('chat.realmChannelsVerifyFailed')
+            : t('chat.realmChannelsChecking')}
+        </Text>
+        {realmChannelSyncFailed === serverId ? (
+          <Pressable onPress={() => void useServerStore.getState().setActiveServer(serverId)}>
+            <Text color={theme.colors.accent}>{t('joinServers.retry')}</Text>
+          </Pressable>
+        ) : null}
+      </View>
+    );
+  }
 
   return (
     <View style={{ flex: 1, backgroundColor: theme.colors.bgApp, paddingTop: insets.top }}>
@@ -1012,9 +1126,11 @@ function ChannelScreen() {
                 </View>
               </SwipeSidebarContainer>
             ) : channel?.type === 'board' ? (
-              <SwipeSidebarContainer onOpenSidebar={() => setChannelsSheetOpen(true)} disabled={isTablet}>
+              <SwipeSidebarContainer onOpenSidebar={() => setChannelsSheetOpen(true)}
+                disabled={isTablet || (boardSwipePosition?.channelId === channel.id && !boardSwipePosition.atLeftEdge)}>
                 <View style={{ flex: 1, paddingBottom: insets.bottom }}>
-                  <BoardChannelView key={channel.id} channel={channel} serverUrl={channelServerUrl} />
+                  <BoardChannelView key={channel.id} channel={channel} serverUrl={channelServerUrl}
+                    onHorizontalScrollEnd={(atLeftEdge) => setBoardSwipePosition({ channelId: channel.id, atLeftEdge })} />
                 </View>
               </SwipeSidebarContainer>
             ) : channel?.type === 'forum' ? (
@@ -1036,7 +1152,7 @@ function ChannelScreen() {
             <ServerMentionProvider serverId={serverId ?? ''} serverUrl={channelServerUrl} token={server?.token}>
             <FlatList
               ref={flatListRef}
-              data={displayMessages}
+              data={renderedMessages}
               keyExtractor={(item) => item.id}
               renderItem={renderItem}
               inverted
@@ -1075,10 +1191,8 @@ function ChannelScreen() {
             />
             </ServerMentionProvider>
             </SwipeSidebarContainer>
-            {(typingText || showOldMessagesBanner) && (
               <View pointerEvents="box-none" style={styles.messageListOverlays}>
-              {typingText && (
-                <View style={[styles.typingBar, { backgroundColor: theme.colors.bgElev1, borderTopColor: theme.colors.lineSoft }]}>
+                <AnimatedTypingBar visible={Boolean(typingText)} style={[styles.typingBar, { backgroundColor: theme.colors.bgElev1, borderTopColor: theme.colors.lineSoft }]}>
                   {singleTypingUser ? (
                     <Avatar
                       username={singleTypingUser.displayName ?? singleTypingUser.username}
@@ -1088,9 +1202,8 @@ function ChannelScreen() {
                       showStatus={false}
                     />
                   ) : null}
-                  <Text variant="caption" color={theme.colors.text3}>{typingText}</Text>
-                </View>
-              )}
+                  <Text variant="caption" color={theme.colors.text3} numberOfLines={1}>{typingText}</Text>
+                </AnimatedTypingBar>
               {showOldMessagesBanner && (
               <View style={[styles.oldMessagesBanner, { backgroundColor: theme.colors.bgElev1, borderTopColor: theme.colors.lineSoft }]}>
                 <Text variant="caption" color={theme.colors.text3} style={{ flex: 1 }}>
@@ -1104,7 +1217,6 @@ function ChannelScreen() {
               </View>
               )}
               </View>
-            )}
             </View>
 
         {replyToMessage && (
@@ -1124,7 +1236,7 @@ function ChannelScreen() {
               onChangeText={handleChangeText}
               placeholder={channel?.type === 'media' ? 'Media-only channel' : `Message #${channel?.name ?? channelId}`}
               onSend={handleSend}
-              disabled={false}
+              disabled={sendInFlight}
               allowText={channel?.type !== 'media'}
               bottomInset={composerBottom}
               expressionLookup={expressionLookup}
@@ -1312,7 +1424,7 @@ function ChannelScreen() {
         }}
         onEdit={(nextText) => {
           if (!activeMessage) return;
-          requestEdit(activeMessage.id, nextText);
+          requestEdit(activeMessage.id, nextText, channelServerUrl ?? undefined);
         }}
         onReply={() => {
           if (!activeMessage) return;
@@ -1344,7 +1456,7 @@ function ChannelScreen() {
         }}
         onDelete={() => {
           if (!activeMessage) return;
-          requestDelete(activeMessage.id, activeMessage.channel_id);
+          requestDelete(activeMessage.id, activeMessage.channel_id, channelServerUrl ?? undefined);
         }}
         onReport={activeMessage && activeMessage.user_id !== selfUser?.id && reportableSafetyArtifacts(activeMessage.content, activeMessage.attachments).length ? () => {
           const message = activeMessage;
@@ -1556,11 +1668,17 @@ const styles = StyleSheet.create({
     gap: 10,
   },
   messageListOverlays: {
-    position: 'absolute',
-    right: 0,
-    bottom: 0,
-    left: 0,
     zIndex: 1,
+  },
+  pendingMessage: {
+    marginHorizontal: 12,
+    marginVertical: 6,
+    marginLeft: 52,
+    paddingHorizontal: 12,
+    paddingVertical: 9,
+    borderWidth: StyleSheet.hairlineWidth,
+    borderRadius: 10,
+    opacity: 0.8,
   },
   typingBar: {
     flexDirection: 'row',

@@ -6,6 +6,8 @@ type BannerState =
   | { visible: true; tone: 'info' | 'success' | 'danger'; text: string; showRestart: boolean };
 
 type BannerContent = { tone: 'info' | 'success' | 'danger'; text: string; showRestart: boolean };
+const UPDATE_RESTART_TIMEOUT_MS = 25_000;
+const UPDATE_RESTART_TIMEOUT_MESSAGE = "Well... normally I'd be gone by now. Either A, you forgot to move me into Applications, or B, your drive is dead. I'm assuming A... Here's an Exit button for ya~! Please give CatRealm a good home (make sure the folder is writable).";
 
 export function DesktopUpdateBanner() {
   const isDesktopClient = typeof window !== 'undefined' && Boolean(window.electron?.checkForUpdates);
@@ -16,8 +18,16 @@ export function DesktopUpdateBanner() {
   // Update splash state
   const [updateSplashShown, setUpdateSplashShown] = useState(false);
   const [updateSplashOpaque, setUpdateSplashOpaque] = useState(false);
+  const [updateRestartTimedOut, setUpdateRestartTimedOut] = useState(false);
   const splashRaf1 = useRef<number | null>(null);
   const splashRaf2 = useRef<number | null>(null);
+  const restartTimeout = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => () => {
+    if (splashRaf1.current !== null) cancelAnimationFrame(splashRaf1.current);
+    if (splashRaf2.current !== null) cancelAnimationFrame(splashRaf2.current);
+    if (restartTimeout.current !== null) clearTimeout(restartTimeout.current);
+  }, []);
 
   // Banner animation state
   const [bannerMounted, setBannerMounted] = useState(false);
@@ -170,6 +180,13 @@ export function DesktopUpdateBanner() {
     if (!window.electron) return;
     setActionError(null);
     setBusy(true);
+    setUpdateRestartTimedOut(false);
+    if (restartTimeout.current !== null) clearTimeout(restartTimeout.current);
+    if (window.electron.platform === 'darwin') {
+      restartTimeout.current = setTimeout(() => {
+        setUpdateRestartTimedOut(true);
+      }, UPDATE_RESTART_TIMEOUT_MS);
+    }
 
     setUpdateSplashShown(true);
     splashRaf1.current = requestAnimationFrame(() => {
@@ -178,15 +195,24 @@ export function DesktopUpdateBanner() {
       });
     });
 
-    const result = await window.electron.installUpdate();
-    if (!result.ok) {
-      setUpdateSplashOpaque(false);
-      setTimeout(() => setUpdateSplashShown(false), 450);
+    try {
+      const result = await window.electron.installUpdate();
+      if (result.ok) return;
       setActionError(result.message ?? 'Update is not ready yet.');
-      setBusy(false);
-      return;
+    } catch {
+      setActionError('Failed to restart into the update.');
     }
-    // On success the app will quit & restart; keep splash visible
+    if (restartTimeout.current !== null) {
+      clearTimeout(restartTimeout.current);
+      restartTimeout.current = null;
+    }
+    setUpdateSplashOpaque(false);
+    setTimeout(() => setUpdateSplashShown(false), 450);
+    setBusy(false);
+  }, []);
+
+  const onExitStalledUpdate = useCallback(() => {
+    void window.electron?.quitApp();
   }, []);
 
   if (!bannerMounted && !updateSplashShown) return null;
@@ -220,17 +246,27 @@ export function DesktopUpdateBanner() {
   return (
     <>
       {updateSplashShown && (
-        <SplashOverlay visible={updateSplashOpaque} message="Restarting to update..." />
+        <SplashOverlay
+          visible={updateSplashOpaque}
+          message={updateRestartTimedOut ? UPDATE_RESTART_TIMEOUT_MESSAGE : 'Restarting to update...'}
+          actionLabel={updateRestartTimedOut ? 'Exit CatRealm' : undefined}
+          onAction={updateRestartTimedOut ? onExitStalledUpdate : undefined}
+        />
       )}
       <style>
         {`
           /* The gradient pans by sliding an oversized ::after layer with transform
              (compositor-only). Panning background-position and pulsing box-shadow
-             repainted the banner every display frame for as long as it was up. */
+             repainted the banner every display frame for as long as it was up.
+             Even on the compositor a smooth loop still sends the GPU process a
+             full frame every display refresh (~4 MB/s at 165 Hz), so the pan
+             steps at 16 updates/s. The step count is set per segment
+             (2.61s / 1.566s / 1.624s of the 5.8s loop) to keep it an even 16/s. */
           @keyframes desktopUpdateAmbiencePan {
-            0%, 100% { transform: translateX(0); }
-            45% { transform: translateX(-61.5%); }
-            72% { transform: translateX(-27.7%); }
+            0% { transform: translateX(0); animation-timing-function: steps(42, end); }
+            45% { transform: translateX(-61.5%); animation-timing-function: steps(25, end); }
+            72% { transform: translateX(-27.7%); animation-timing-function: steps(26, end); }
+            100% { transform: translateX(0); }
           }
 
           @keyframes desktopUpdateShimmerSweep {
@@ -281,9 +317,11 @@ export function DesktopUpdateBanner() {
             animation: desktopUpdateAmbiencePan 5.8s ease-in-out infinite;
           }
 
+          /* 16 updates/s: 2.2s per half of the 4.4s loop. */
           @keyframes desktopUpdateDangerPan {
-            0%, 100% { transform: translateX(0); }
-            50% { transform: translateX(-61.5%); }
+            0% { transform: translateX(0); animation-timing-function: steps(35, end); }
+            50% { transform: translateX(-61.5%); animation-timing-function: steps(35, end); }
+            100% { transform: translateX(0); }
           }
 
           .desktop-update-ambience--danger {
@@ -295,6 +333,9 @@ export function DesktopUpdateBanner() {
             animation: desktopUpdateDangerPan 4.4s ease-in-out infinite;
           }
 
+          /* The shimmer stays smooth: it only moves for 0.8s of every 10s and
+             holds still otherwise (~0.2 MB/s on average). Stepping the sweep
+             made the streak jump ~90px at a time and strobe. */
           .desktop-update-ambience::before {
             content: "";
             position: absolute;

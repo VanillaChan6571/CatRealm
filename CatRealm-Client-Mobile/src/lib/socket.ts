@@ -2,9 +2,8 @@
  * Socket.io adapter — mirrors `CatRealm-Client/src/lib/socket.ts`.
  *
  * Multiple sockets can be live at once (one per CatRealm server). The "active"
- * socket follows the user's currently-focused server. Decentralized mode uses
- * exactly one socket; in that case `getSocket()` returns it without needing
- * to set an active URL first.
+ * socket follows the user's currently-focused server. A missing active URL
+ * never falls back to another socket, especially the separate Central DM one.
  */
 
 import { io, Socket } from 'socket.io-client';
@@ -63,7 +62,9 @@ export function connectSocket(serverUrl: string, token: string): Socket {
 
   const socket = io(serverUrl, {
     auth,
-    transports: ['websocket'],
+    // Start with the same HTTP path used by message history, then upgrade when
+    // WebSocket is available. Some mobile networks allow HTTP but block WS.
+    transports: ['polling', 'websocket'],
     reconnection: true,
     reconnectionDelay: 1000,
     reconnectionDelayMax: 5000,
@@ -74,11 +75,8 @@ export function connectSocket(serverUrl: string, token: string): Socket {
   return socket;
 }
 
-export function getSocket(serverUrl?: string): Socket | null {
-  if (serverUrl) return sockets.get(serverUrl) ?? null;
-  if (activeUrl) return sockets.get(activeUrl) ?? null;
-  if (sockets.size === 1) return sockets.values().next().value ?? null;
-  return null;
+export function getSocket(serverUrl: string): Socket | null {
+  return sockets.get(serverUrl) ?? null;
 }
 
 export function disconnectSocket(serverUrl?: string) {

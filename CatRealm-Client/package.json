@@ -1,7 +1,7 @@
 {
   "name": "catrealm-client",
   "private": true,
-  "version": "1.9.8",
+  "version": "1.9.9",
   "description": "Official CatRealm client for web and desktop.",
   "license": "AGPL-3.0-or-later",
   "homepage": "https://catrealm.app",
@@ -77,12 +77,15 @@
       ]
     },
     "nsis": {
-      "oneClick": true,
+      "oneClick": false,
       "perMachine": false,
       "allowElevation": true,
+      "include": "build/installer/sparky.nsh",
+      "installerSidebar": "build/installer/sparky/installerSidebar.bmp",
+      "uninstallerSidebar": "build/installer/sparky/installerSidebar.bmp",
+      "installerHeader": "build/installer/sparky/installerHeader.bmp",
       "installerIcon": "public/icon.ico",
       "uninstallerIcon": "public/icon.ico",
-      "installerHeaderIcon": "public/icon.ico",
       "displayLanguageSelector": false,
       "uninstallDisplayName": "CatRealm"
     },
@@ -99,8 +102,9 @@
     "@heroicons/react": "^2.2.0",
     "@jitsi/rnnoise-wasm": "^0.2.1",
     "@noble/curves": "^2.2.0",
+    "@noble/post-quantum": "0.7.1",
     "@simplewebauthn/browser": "^13.3.0",
-    "axios": "^1.13.5",
+    "axios": "1.22.0",
     "eld": "2.1.0",
     "electron-updater": "^6.8.3",
     "emojibase-data": "^17.0.0",

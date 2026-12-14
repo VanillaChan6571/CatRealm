@@ -54,6 +54,25 @@ it('does not render a local asset URL returned by a public expression manifest',
   expect(lookup?.has('wave')).toBe(false);
 });
 
+it('resolves old Realm emote names after a rename while preferring current names', async () => {
+  const realm = 'https://renamed-realm.example';
+  vi.stubGlobal('fetch', vi.fn().mockResolvedValue({
+    ok: true,
+    json: async () => ({
+      emotes: [
+        { name: 'new-name', aliases: ['old-name', 'taken'], file_url: '/new.png' },
+        { name: 'taken', file_url: '/taken.png' },
+      ],
+      'anim-emotes': [], stickers: [], 'anim-stickers': [],
+    }),
+  }));
+
+  const lookup = await loadServerEmoteLookup(realm, ['old-name']);
+  expect(lookup?.get('new-name')?.emote).toBe(`${realm}/new.png`);
+  expect(lookup?.get('old-name')?.emote).toBe(`${realm}/new.png`);
+  expect(lookup?.get('taken')?.emote).toBe(`${realm}/taken.png`);
+});
+
 it('refetches an owner manifest when a message needs a sticker uploaded after it was cached', async () => {
   const fetchManifest = vi.fn()
     .mockResolvedValueOnce(manifestWith([{ name: 'squishy', url: '/s.png' }]))

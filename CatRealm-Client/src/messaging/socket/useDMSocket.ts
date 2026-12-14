@@ -9,9 +9,11 @@ import { useSettingsStore } from '../../stores/settingsStore';
 import { playNotificationSound } from '../../lib/notificationSounds';
 import {
   DM_NOTIFICATION_FALLBACK_BODY,
+  GROUP_NOTIFICATION_FALLBACK_BODY,
   dmNotificationPreview,
   holdDMNotification,
   isAppInBackground,
+  messageNotificationPreview,
   releaseDMNotification,
   showDesktopNotification,
 } from '../../lib/desktopNotifications';
@@ -35,6 +37,7 @@ import {
 } from '../crypto/dmKeyStore';
 import { getLocalDeviceId } from '../../lib/deviceIdentity';
 import { logDMKeyDebug, logDMKeyError } from '../crypto/dmKeyDebug';
+import { reloadActiveDMOnKeyUpdate } from './dmKeyUpdateRefresh';
 
 // E2EE key-recovery throttles. Module-level so effect remounts don't reset
 // them: every manifest/keys fetch counts against the shared per-user DM rate
@@ -211,15 +214,14 @@ export function useDMSocket() {
       }
       const dmState = useDMStore.getState();
       if (dmState.activeConversationId === conversationId) {
-        void (async () => {
-          // If the initial locked load is still in flight, wait for it to
-          // finish and then run a fresh pass with the newly available key.
-          await dmState.loadMessages(conversationId);
-          if (useDMStore.getState().activeConversationId === conversationId) {
-            await useDMStore.getState().loadMessages(conversationId);
-          }
-          useDMKeyHealthStore.getState().markConversationKeysUpdated(conversationId);
-        })();
+        void reloadActiveDMOnKeyUpdate(
+          conversationId,
+          () => useDMStore.getState().activeConversationId,
+          (id) => useDMStore.getState().loadMessages(id),
+          (id) => useDMKeyHealthStore.getState().markConversationKeysUpdated(id),
+        ).catch((error) => {
+          logDMKeyError('Failed to reload DM after key update', error, { conversationId });
+        });
       } else {
         useDMKeyHealthStore.getState().markConversationKeysUpdated(conversationId);
       }
@@ -346,7 +348,48 @@ export function useDMSocket() {
 
     const onGroupMessage = async (payload: Record<string, unknown>) => {
       await useGroupChatStore.getState().handleIncomingMessage(payload);
-      void useGroupChatStore.getState().handleListUpdate(typeof payload.groupChatId === 'string' ? payload.groupChatId : null);
+      const groupChatId = typeof payload.groupChatId === 'string' ? payload.groupChatId : null;
+      void useGroupChatStore.getState().handleListUpdate(groupChatId);
+      if (groupChatId && typeof payload.id === 'string') notifyGroupMessage(groupChatId, payload.id, payload);
+    };
+
+    // Central sends group messages only as gc:message (no notification:new
+    // like DMs get), so the sound and desktop toast are raised here.
+    const notifyGroupMessage = (groupChatId: string, messageId: string, payload: Record<string, unknown>) => {
+      const gcState = useGroupChatStore.getState();
+      const message = gcState.messagesByGroupId[groupChatId]?.find((m) => m.id === messageId);
+      const senderId = message?.senderId ?? (typeof payload.senderId === 'string' ? payload.senderId : null);
+      const isSystemMessage = (message?.messageType ?? payload.messageType) === 'system';
+      if (isSystemMessage || !senderId || senderId === useAuthStore.getState().user?.id) return;
+
+      const inForeground = !isAppInBackground();
+      const inCurrentGroup = gcState.groupViewOpen && gcState.activeGroupId === groupChatId;
+      const settings = useSettingsStore.getState();
+      const soundsDisabled = settings.streamerMode && settings.streamerModeDisableSounds;
+      // Same rules and sound settings as DMs: group chats are direct messages too.
+      if ((!window.electron || !inForeground) && settings.notificationsEnabled && !soundsDisabled) {
+        if (inCurrentGroup && settings.soundDMMessageInCurrent) {
+          playNotificationSound('dm-message-current', settings.soundVolumes?.['soundDMMessageInCurrent'] ?? 60);
+        } else if (!inCurrentGroup && settings.soundDMMessageFromOther) {
+          playNotificationSound('dm-message-other', settings.soundVolumes?.['soundDMMessageFromOther'] ?? 60);
+        }
+      }
+
+      // Like DM toasts, not tied to notificationsEnabled (that setting gates sounds).
+      if (inForeground && inCurrentGroup) return;
+      const group = gcState.groups.find((g) => g.id === groupChatId);
+      const hidePersonalInfo = settings.streamerMode && settings.streamerModeHidePI;
+      const sender = message?.senderDisplayName || message?.senderUsername || 'Someone';
+      showDesktopNotification({
+        id: `gc:${messageId}`,
+        sourceKind: 'group',
+        sourceId: groupChatId,
+        title: group?.name || 'Group chat',
+        body: hidePersonalInfo || !message
+          ? GROUP_NOTIFICATION_FALLBACK_BODY
+          : `${sender}: ${messageNotificationPreview(message, GROUP_NOTIFICATION_FALLBACK_BODY)}`,
+        iconUrl: hidePersonalInfo ? undefined : resolveAvatarUrl(group?.avatar ?? null, null, 'central') ?? undefined,
+      });
     };
 
     const onGroupMessageUpdate = async (payload: Record<string, unknown>) => {

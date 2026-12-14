@@ -74,6 +74,7 @@ export const StorageKeys = {
   voipPushToken: 'catrealm.voip-push-token',
   deviceId: 'catrealm.device-id',
   deviceDmPrivateKey: 'catrealm.device-dm-private-key',
+  deviceDmPqSeed: 'catrealm.device-dm-pq-seed',
   deviceNotificationPrivateKey: 'catrealm.device-notification-private-key',
   deviceIdentityOwner: 'catrealm.device-identity-owner',
   deviceIdentityLegacyDeviceId: 'catrealm.device-identity-legacy-device-id',
@@ -88,4 +89,5 @@ export const accountServerUrlKey = (userId: string) => `catrealm.active-server-u
 export const accountDeviceIdKey = (userId: string) => `catrealm.device-id.${userId}`;
 export const accountCentralDeviceSecretKey = (userId: string) => `catrealm.central-device-secret.${userId}`;
 export const accountDeviceDmPrivateKeyKey = (userId: string) => `catrealm.device-dm-private-key.${userId}`;
+export const accountDeviceDmPqSeedKey = (userId: string) => `catrealm.device-dm-pq-seed.${userId}`;
 export const accountDeviceNotificationPrivateKeyKey = (userId: string) => `catrealm.device-notification-private-key.${userId}`;

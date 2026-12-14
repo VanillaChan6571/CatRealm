@@ -14,8 +14,16 @@ jest.mock('@/components/MobileComposer', () => ({ MobileComposer: (props: any) =
   mockComposer = props;
   return require('react').createElement(require('react-native').TouchableOpacity, { accessibilityLabel: 'Send chat message', onPress: () => props.onSend('hello') });
 } }));
-jest.mock('@/stores/authStore', () => ({ useAuthStore: (select: any) => select({ user: { id: 'self', accountType: 'central' } }) }));
-jest.mock('@/stores/serverStore', () => ({ useServerStore: (select: any) => select({ byId: () => mockServer, channels: { realm: [{ id: 'movies', effective_permissions: mockPermissions }] } }) }));
+jest.mock('@/stores/authStore', () => {
+  const useAuthStore = (select: any) => select(mockAuthState);
+  useAuthStore.getState = () => mockAuthState;
+  return { useAuthStore };
+});
+jest.mock('@/stores/serverStore', () => {
+  const useServerStore = (select: any) => select(mockServerState);
+  useServerStore.getState = () => mockServerState;
+  return { useServerStore };
+});
 jest.mock('@/stores/theaterStore', () => ({ useTheaterStore: (select: any) => select({ realmUser: { id: 'self', permissions: 6 } }) }));
 jest.mock('@/stores/blockedUsersStore', () => ({ useBlockedUsersStore: (select: any) => select({ blockedUsers: mockBlocked }) }));
 jest.mock('@/stores/channelStore', () => ({ useChannelStore: { getState: () => mockChannel } }));
@@ -24,6 +32,14 @@ jest.mock('@/lib/api', () => ({ createApi: (...args: any[]) => { mockApiArgs(...
 jest.mock('@/lib/expressionCache', () => ({ useExpressionLookup: () => null }));
 jest.mock('@/lib/debugLog', () => ({ debugLog: jest.fn() }));
 const mockServer = { url: 'https://realm.test', token: 'realm-token' as string | undefined };
+const mockAuthState = { user: { id: 'self', accountType: 'central' }, token: 'central-token', syncKey: 'sync-key', serverUrl: 'https://central.test' };
+const mockServerState = {
+  activeServerId: 'realm',
+  realmChannelSyncPending: null as string | null,
+  realmChannelSyncFailed: null as string | null,
+  byId: () => mockServer,
+  get channels() { return { realm: [{ id: 'movies', effective_permissions: mockPermissions }] }; },
+};
 let mockPermissions = 6;
 let mockBlocked = new Set<string>();
 let mockComposer: any;
@@ -37,6 +53,7 @@ const panel = () => <TheaterChatPanel serverId="realm" channelId="movies" />;
 beforeEach(() => {
   jest.clearAllMocks(); useMessageStore.getState().reset();
   mockPermissions = 6; mockBlocked = new Set(); mockServer.token = 'realm-token'; mockSocket.connected = true;
+  mockServerState.realmChannelSyncPending = null; mockServerState.realmChannelSyncFailed = null;
   mockChannel.activeChannelId = null;
   mockGet.mockResolvedValue({ data: [msg('history', 100)] });
 });
@@ -115,8 +132,15 @@ test('keeps a draft when disconnected', async () => {
   await act(() => mockComposer.onChangeText('keep this'));
   mockSocket.connected = false;
   await fireEvent.press(screen.getByLabelText('Send chat message'));
+  expect(mockComposer.onSend('keep this')).toBe(false);
   expect(mockComposer.value).toBe('keep this');
   expect(screen.getByText('Chat is disconnected. Reconnect and try again.')).toBeTruthy();
+});
+test('an unverified Realm cannot load or send theater chat', async () => {
+  mockServerState.realmChannelSyncFailed = 'realm';
+  const screen = await render(panel());
+  expect(mockGet).not.toHaveBeenCalled();
+  expect(screen.queryByLabelText('Send chat message')).toBeNull();
 });
 test('respects read-only and no-history channel permissions', async () => {
   mockPermissions = 2;

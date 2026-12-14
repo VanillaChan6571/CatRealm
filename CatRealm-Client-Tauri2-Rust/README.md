@@ -1,9 +1,8 @@
 # CatRealm Desktop — Tauri 2 / Rust Spike
 
-A Rust-shell (Tauri 2 + WebView2) version of the CatRealm desktop client. It
-loads the **existing** React renderer from `../CatRealm-Client` — nothing in
-that codebase is forked or modified. The Electron app remains the shipping
-desktop client until this spike proves out.
+CatRealm Sushi uses a Tauri 2 and Rust desktop shell around the shared React
+renderer in `../CatRealm-Client`. It runs in WebView2 on Windows, WebKitGTK on
+Linux, and WKWebView on macOS.
 
 ## How it works
 
@@ -35,10 +34,27 @@ desktop client until this spike proves out.
 cd ../CatRealm-Client && npm run dev        # terminal 1
 npm install && npm run dev                  # terminal 2, in this folder
 
-# production-style (loads ../CatRealm-Client/dist)
-cd ../CatRealm-Client && npm run build
-npm run build                               # NSIS bundle on Windows
+# production-style, from the repository root
+npm --prefix CatRealm-Client ci
+npm --prefix CatRealm-Client run build
+npm --prefix CatRealm-Client-Tauri2-Rust ci
+npm --prefix CatRealm-Client-Tauri2-Rust run build
 ```
+
+### macOS
+
+With Xcode command line tools, Node.js, and Rust installed, run the production
+commands above and prefix the last command with `APPLE_SIGNING_IDENTITY=-` for
+an ad-hoc signed local build. Tauri builds for the current Mac's architecture and
+writes the `.app` and `.dmg` under `src-tauri/target/release/bundle/` in this
+project. macOS uses WKWebView for microphone and camera access. Native screen
+sharing, app-audio capture, and automatic updates are unavailable in this build.
+
+Run **CatRealm macOS Sushi** from the GitHub Actions tab to build on the
+self-hosted Apple Silicon runner. The disk image is available as an Actions
+artifact and contains the ad-hoc signed app.
+
+### Linux
 
 On Linux, install the build and native-media prerequisites first:
 

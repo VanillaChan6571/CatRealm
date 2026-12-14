@@ -9,6 +9,8 @@ const MAX_BUFFER = 2 * 1024 * 1024;
 const GAME_LIBRARY_BASE_URL = process.env.CATREALM_GAME_LIBRARY_BASE_URL || 'https://auth.catrealm.app';
 const GAME_LIBRARY_PAGE_SIZE = 100;
 const GAME_LIBRARY_CACHE_TTL_MS = 5 * 60 * 1000;
+const GAME_LIBRARY_RETRY_MS = 30 * 1000;
+const GAME_LIBRARY_TIMEOUT_MS = 5 * 1000;
 
 function normalizeProcessName(value) {
   return String(value || '').trim().toLowerCase();
@@ -45,10 +47,14 @@ function normalizeProcessRows(parsed) {
   })).filter((row) => row.name);
 }
 
-function matchCatalogEntry(processName) {
-  const normalized = normalizeProcessName(processName);
-  if (!normalized) return null;
-  return GAME_CATALOG[normalized] || null;
+function findCatalogEntry(catalog, processName) {
+  const name = normalizeProcessName(processName);
+  if (Object.hasOwn(catalog, name)) return catalog[name];
+  if (name.endsWith('.exe')) {
+    const bareName = name.slice(0, -4);
+    if (Object.hasOwn(catalog, bareName)) return catalog[bareName];
+  }
+  return Object.hasOwn(GAME_CATALOG, name) ? GAME_CATALOG[name] : null;
 }
 
 class GameActivityService extends EventEmitter {
@@ -56,9 +62,10 @@ class GameActivityService extends EventEmitter {
     super();
     this._enabled = false;
     this._timer = null;
-    this._pollInFlight = false;
-    this._remoteCatalog = null;
-    this._remoteCatalogFetchedAt = 0;
+    this._pollInFlight = null;
+    this._remoteCatalog = Object.create(null);
+    this._catalogNextCheckAt = 0;
+    this._catalogRevision = 0;
     this._remoteCatalogPromise = null;
     this._state = {
       supported: process.platform === 'win32',
@@ -71,16 +78,18 @@ class GameActivityService extends EventEmitter {
   }
 
   invalidateCatalog() {
-    this._remoteCatalog = null;
-    this._remoteCatalogFetchedAt = 0;
+    this._catalogRevision += 1;
+    this._catalogNextCheckAt = 0;
   }
 
   async refreshCatalog() {
     this.invalidateCatalog();
-    return this._getCatalog();
+    await this._remoteCatalogPromise;
+    return { ...GAME_CATALOG, ...(await this._getCatalog()) };
   }
 
   async refreshNow() {
+    await this._pollInFlight;
     await this._pollNow();
     return this.getState();
   }
@@ -122,7 +131,7 @@ class GameActivityService extends EventEmitter {
       lastError: null,
     });
     await this._pollNow();
-    this._startTimer();
+    if (this._enabled) this._startTimer();
     return this.getState();
   }
 
@@ -155,11 +164,21 @@ class GameActivityService extends EventEmitter {
   }
 
   async _pollNow() {
-    if (!this._enabled || !this._state.supported || this._pollInFlight) return;
-    this._pollInFlight = true;
+    if (!this._enabled || !this._state.supported) return;
+    if (!this._pollInFlight) {
+      this._pollInFlight = this._detect().finally(() => {
+        this._pollInFlight = null;
+      });
+    }
+    await this._pollInFlight;
+  }
+
+  async _detect() {
     try {
       const catalog = await this._getCatalog();
+      if (!this._enabled) return;
       const activity = await detectWindowsGameActivity(catalog);
+      if (!this._enabled) return;
       this._setState({
         enabled: true,
         status: activity ? 'active' : 'idle',
@@ -167,34 +186,38 @@ class GameActivityService extends EventEmitter {
         lastError: null,
       });
     } catch (error) {
+      if (!this._enabled) return;
       this._setState({
         enabled: true,
         status: 'error',
         activity: null,
         lastError: error instanceof Error ? error.message : 'Failed to inspect running games',
       });
-    } finally {
-      this._pollInFlight = false;
     }
   }
 
   async _getCatalog() {
-    if (this._remoteCatalog && (Date.now() - this._remoteCatalogFetchedAt) < GAME_LIBRARY_CACHE_TTL_MS) {
-      return { ...GAME_CATALOG, ...this._remoteCatalog };
+    if (Date.now() < this._catalogNextCheckAt) {
+      return this._remoteCatalog;
     }
 
     if (!this._remoteCatalogPromise) {
+      const revision = this._catalogRevision;
       this._remoteCatalogPromise = (async () => {
         try {
           const remoteCatalog = await fetchRemoteGameCatalog();
-          this._remoteCatalog = remoteCatalog;
-          this._remoteCatalogFetchedAt = Date.now();
+          if (revision === this._catalogRevision) {
+            this._remoteCatalog = remoteCatalog;
+            this._catalogNextCheckAt = Date.now() + GAME_LIBRARY_CACHE_TTL_MS;
+          }
         } catch {
-          // Keep using the bundled catalog if live lookup fails.
+          if (revision === this._catalogRevision) {
+            this._catalogNextCheckAt = Date.now() + GAME_LIBRARY_RETRY_MS;
+          }
         } finally {
           this._remoteCatalogPromise = null;
         }
-        return { ...GAME_CATALOG, ...(this._remoteCatalog || {}) };
+        return this._remoteCatalog;
       })();
     }
 
@@ -205,13 +228,14 @@ class GameActivityService extends EventEmitter {
 async function fetchRemoteGameCatalog() {
   if (typeof fetch !== 'function') return {};
 
-  const catalog = {};
+  const catalog = Object.create(null);
   let page = 1;
   let total = 0;
 
   while (page === 1 || ((page - 1) * GAME_LIBRARY_PAGE_SIZE) < total) {
-    const url = `${GAME_LIBRARY_BASE_URL}/api/gamelibrary/games?page=${page}&limit=${GAME_LIBRARY_PAGE_SIZE}`;
+    const url = `${GAME_LIBRARY_BASE_URL.replace(/\/+$/, '')}/api/gamelibrary/games?page=${page}&limit=${GAME_LIBRARY_PAGE_SIZE}`;
     const res = await fetch(url, {
+      signal: AbortSignal.timeout(GAME_LIBRARY_TIMEOUT_MS),
       headers: {
         'X-CatRealm-Client': 'desktop',
       },
@@ -221,7 +245,8 @@ async function fetchRemoteGameCatalog() {
     }
 
     const data = await res.json();
-    const games = Array.isArray(data?.games) ? data.games : [];
+    if (!Array.isArray(data?.games)) throw new Error('Invalid Game Library catalog');
+    const games = data.games;
     total = Number(data?.total || games.length);
 
     for (const game of games) {
@@ -272,7 +297,7 @@ async function detectWindowsGameActivity(catalog) {
 
   const matches = normalizeProcessRows(parsed)
     .map((row) => {
-      const entry = catalog?.[normalizeProcessName(row.name)] || matchCatalogEntry(row.name);
+      const entry = findCatalogEntry(catalog, row.name);
       if (!entry) return null;
       return {
         processName: row.name,

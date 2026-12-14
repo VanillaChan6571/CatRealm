@@ -38,7 +38,8 @@ interface ChannelState {
   refreshChannelsIfStale: (maxAgeMs?: number) => Promise<void>;
   refreshCategoriesIfStale: (maxAgeMs?: number) => Promise<void>;
   createCategory: (name: string) => Promise<void>;
-  updateCategory: (categoryId: string, name: string) => Promise<void>;
+  // `color` undefined leaves the colour alone; null resets it to automatic.
+  updateCategory: (categoryId: string, name: string, color?: string | null) => Promise<void>;
   deleteCategory: (categoryId: string) => Promise<void>;
   reorderChannels: (channelIds: string[]) => Promise<void>;
   reorderCategories: (categoryIds: string[]) => Promise<void>;
@@ -167,9 +168,9 @@ export const useChannelStore = create<ChannelState>((set, get) => ({
     await get().fetchCategories();
   },
 
-  updateCategory: async (categoryId, name) => {
+  updateCategory: async (categoryId, name, color) => {
     const api = createApi();
-    await api.patch(`/api/categories/${categoryId}`, { name });
+    await api.patch(`/api/categories/${categoryId}`, color === undefined ? { name } : { name, color });
     await get().fetchCategories();
   },
 

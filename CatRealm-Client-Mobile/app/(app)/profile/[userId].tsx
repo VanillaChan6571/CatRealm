@@ -78,6 +78,7 @@ export default function ProfileScreen() {
   const [profileRefreshing, setProfileRefreshing] = useState(false);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [requestSending, setRequestSending] = useState(false);
+  const [messageOpening, setMessageOpening] = useState(false);
   const [confirmRemoveOpen, setConfirmRemoveOpen] = useState(false);
   const [profileReportOpen, setProfileReportOpen] = useState(false);
   const [profileReportReason, setProfileReportReason] = useState<'grooming_or_exploitation' | 'child_sexual_abuse' | 'other_child_safety'>('grooming_or_exploitation');
@@ -356,27 +357,38 @@ export default function ProfileScreen() {
   );
   const canUseCentralSocialActions = profile?.accountType === 'central' && !profile.isBot;
 
-  const handleSendMessage = () => {
-    void (async () => {
-      if (!userId) return;
+  const handleSendMessage = async () => {
+    if (messageOpening || !profile) return;
+    const targetUserId = profile.centralId || (viewContext === 'central' ? profile.id : null);
+    if (!targetUserId) {
+      Alert.alert('Could not open DM', 'This profile has no Central account ID.');
+      return;
+    }
 
-      let convo = conversations.find((c) => c.otherUserId === userId);
-      if (!convo) {
-        try {
-          // This endpoint creates the conversation if it doesn't exist yet.
-          await createAuthenticatedApi().get(`/api/dms/${userId}/messages`, {
-            params: { limit: 1 },
-          });
-          await fetchConversations();
-          convo = useDMStore.getState().conversations.find((c) => c.otherUserId === userId);
-        } catch {
-          return;
-        }
+    setMessageOpening(true);
+    try {
+      let conversationId = conversations.find((c) => c.otherUserId === targetUserId)?.id;
+      if (!conversationId) {
+        // Central creates a conversation on first history fetch and returns its ID.
+        const response = await createAuthenticatedApi().get<{ conversationId: string }>(
+          `/api/dms/${encodeURIComponent(targetUserId)}/messages`,
+          { params: { limit: 1 } },
+        );
+        conversationId = response.data.conversationId;
+        await fetchConversations();
       }
-
-      if (!convo) return;
-      router.replace({ pathname: '/dm/[conversationId]', params: { conversationId: convo.id } });
-    })();
+      if (!conversationId) throw new Error('The DM could not be created. Please try again.');
+      router.replace({ pathname: '/dm/[conversationId]', params: { conversationId } });
+    } catch (error) {
+      const response = (error as { response?: { data?: { error?: unknown } } })?.response;
+      const serverMessage = response?.data?.error;
+      Alert.alert('Could not open DM',
+        typeof serverMessage === 'string' && serverMessage.trim()
+          ? serverMessage
+          : error instanceof Error ? error.message : 'Please try again.');
+    } finally {
+      setMessageOpening(false);
+    }
   };
 
   const handleAddFriend = async () => {
@@ -721,7 +733,8 @@ export default function ProfileScreen() {
                 </Pressable>}
                 <Pressable
                   haptic
-                  onPress={handleSendMessage}
+                  disabled={messageOpening}
+                  onPress={() => void handleSendMessage()}
                   style={[
                     styles.actionBtn,
                     {
@@ -730,7 +743,9 @@ export default function ProfileScreen() {
                     },
                   ]}
                 >
-                  <MessageCircle size={18} color={theme.colors.textOnAccent} />
+                  {messageOpening
+                    ? <ActivityIndicator size="small" color={theme.colors.textOnAccent} />
+                    : <MessageCircle size={18} color={theme.colors.textOnAccent} />}
                   <Text variant="subtitle" color={theme.colors.textOnAccent}>
                     {t('profile.sendMessage')}
                   </Text>

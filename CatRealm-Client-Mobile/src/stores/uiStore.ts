@@ -10,6 +10,9 @@ export interface MediaViewerItem {
   name?: string | null;
   /** Set when the URL has no telling extension (e.g. /api/embed-media?token=). */
   kind?: 'image' | 'video';
+  /** Ephemeral plaintext from a DM. Do not persist or treat its URI as a shareable link. */
+  decryptedLocal?: boolean;
+  mime?: string;
 }
 
 export type NavigationDrawer = 'servers' | 'channels';

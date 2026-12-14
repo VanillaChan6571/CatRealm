@@ -8,6 +8,7 @@ export type ExpressionType = 'emotes' | 'anim-emotes' | 'stickers' | 'anim-stick
 export type ExpressionItem = {
   id: string;
   name: string;
+  aliases?: string[];
   type: ExpressionType;
   owner_id?: string;
   token_alias?: string;

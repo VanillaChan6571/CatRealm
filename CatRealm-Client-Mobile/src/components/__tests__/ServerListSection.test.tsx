@@ -1,6 +1,8 @@
-import { fireEvent, render } from '@testing-library/react-native';
+import { fireEvent, render, waitFor } from '@testing-library/react-native';
 import { ServerListSection } from '../ServerListSection';
 
+const mockSetStringAsync = jest.fn().mockResolvedValue(undefined);
+jest.mock('expo-clipboard', () => ({ setStringAsync: (value: string) => mockSetStringAsync(value) }));
 const mockCreate = jest.fn();
 const mockMove = jest.fn();
 const mockRemove = jest.fn();
@@ -10,7 +12,7 @@ const mockToggle = jest.fn();
 jest.mock('expo-router', () => ({ useFocusEffect: jest.fn() }));
 let mockIsTablet = false;
 jest.mock('@/hooks/useDeviceLayout', () => ({ useDeviceLayout: () => ({ isTablet: mockIsTablet }) }));
-const mockServers = ['Alpha', 'Beta', 'Gamma'].map((name) => ({ id: name, name, membersOnline: 3, mention: 0 }));
+const mockServers = ['Alpha', 'Beta', 'Gamma'].map((name) => ({ id: name, name, url: `https://${name.toLowerCase()}.example:25576`, membersOnline: 3, mention: 0 }));
 const mockFolders = [
   { id: 'friends', name: 'Friends', color: '#5865F2', isOpen: true, serverUrls: ['Alpha'] },
   { id: 'games', name: 'Games', color: '#23A559', isOpen: false, serverUrls: ['Beta'] },
@@ -28,7 +30,7 @@ jest.mock('@/lib/realmReadState', () => ({ syncRealmUnreadCounts: jest.fn(), use
 jest.mock('@/theme', () => ({ useTheme: () => ({ colors: {}, spacing: {}, radius: {} }) }));
 jest.mock('lucide-react-native', () => ({
   ArrowUpDown: 'Icon', ChevronDown: 'Icon', ChevronRight: 'Icon', ChevronUp: 'Icon',
-  Folder: 'Icon', FolderOpen: 'Icon', FolderPlus: 'Icon', MoreHorizontal: 'Icon', X: 'Icon', Trash2: 'Icon', Check: 'Icon',
+  Copy: 'Icon', Folder: 'Icon', FolderOpen: 'Icon', FolderPlus: 'Icon', MoreHorizontal: 'Icon', X: 'Icon', Trash2: 'Icon', Check: 'Icon',
 }));
 jest.mock('../Text', () => ({ Text: require('react-native').Text }));
 jest.mock('../Pressable', () => ({ Pressable: require('react-native').Pressable }));
@@ -41,6 +43,21 @@ jest.mock('../Sheet', () => ({ Sheet: ({ open, children, presentation }: { open:
 
 beforeEach(() => { jest.clearAllMocks(); mockIsTablet = false; });
 const setup = (onServerPress = jest.fn()) => render(<ServerListSection variant="panel" activeServerId="Alpha" onServerPress={onServerPress} />);
+
+test('copies the saved realm address from Manage Realms and its options sheet', async () => {
+  const open = jest.fn();
+  const screen = await setup(open);
+  expect(screen.getByText('https://gamma.example:25576')).toBeTruthy();
+  await fireEvent.press(screen.getByLabelText('folders.copyAddress Gamma'));
+  await waitFor(() => expect(mockSetStringAsync).toHaveBeenCalledWith('https://gamma.example:25576'));
+  expect(open).not.toHaveBeenCalled();
+
+  await fireEvent.press(screen.getByLabelText('folders.serverOptions Alpha'));
+  expect(screen.getAllByText('https://alpha.example:25576')).toHaveLength(2);
+  await fireEvent.press(screen.getAllByLabelText('folders.copyAddress Alpha')[1]);
+  await waitFor(() => expect(mockSetStringAsync).toHaveBeenCalledWith('https://alpha.example:25576'));
+  expect(open).not.toHaveBeenCalled();
+});
 
 test.each([false, true])('server editing uses the correct presentation on tablet=%s', async (isTablet) => {
   mockIsTablet = isTablet;

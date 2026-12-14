@@ -81,7 +81,10 @@ import { Modal } from '../ui/Modal';
 import { DMAttachmentPreview } from './DMAttachmentPreview';
 import { DMConversationHeader } from './DMConversationHeader';
 import { DMKeyRecoveryPanel } from './DMKeyRecoveryPanel';
-import { fetchDMKeyManifest, deriveDMEncryptionState, areAllKeyHoldersBlocked, needsProofToShareDMKey, loadConversationSecretForCurrentDevice, useDMKeyHealthStore, type DMEncryptionState } from '../../messaging/crypto/dmKeyStore';
+import { DMV3UpgradeBanner } from './DMV3UpgradeBanner';
+import { classifyLockedDMKey, dmAccessMode, type DMLockedKeyIssue } from './dmAccessState';
+import { activeDMSuite, canInitiateDMV3, fetchDMKeyManifest, getConversationSecretForSend, deriveDMEncryptionState, areAllKeyHoldersBlocked, needsProofToShareDMKey, loadConversationSecretForCurrentDevice, syncKnownConversationKeys, useDMKeyHealthStore, type DMEncryptionState } from '../../messaging/crypto/dmKeyStore';
+import { verifyCurrentDeviceForKeySharing } from '../../lib/verifyDeviceForKeySharing';
 import { useTranslation } from 'react-i18next';
 
 // Shown on a locked conversation when every key-holding device has a lapsed
@@ -94,7 +97,7 @@ function DMKeyRetrustBanner() {
     </div>
   );
 }
-import { getLocalDeviceId } from '../../lib/deviceIdentity';
+import { compareLocalDmDevicePublicKeys, getLocalDeviceId } from '../../lib/deviceIdentity';
 import { DMEncryptionInfoModal, DMRetentionSettingsModal } from './DMInfoModals';
 import { DMMessageList } from './DMMessageList';
 import { DMRetentionBanners } from './DMRetentionBanners';
@@ -111,12 +114,46 @@ import { useDropManifestsOnExpressionsChanged } from '../../lib/expressionEvents
 const EXTERNAL_EMOJI_DISCORD_BIT = 0x40000n;
 const EXTERNAL_STICKER_DISCORD_BIT = 0x2000000000n;
 const EMPTY_DM_PINS: import('../../messaging/pins/dmPinSlice').DMPinnedEntry[] = [];
+const LOCKED_DM_EXPLANATIONS: Record<DMLockedKeyIssue, string> = {
+  'setup-v3': 'This trusted device has not registered a V3 encryption key. Set up V3 on this device below, then a trusted device with this DM can share the conversation key.',
+  'awaiting-share': 'Central has not provided this device with the current DM key yet. Keep another trusted device for this account online, then retry or request key recovery below.',
+  'local-key-missing': 'This installation is missing a private key for its registered trusted device. Retry cannot recreate that key. Keep this app’s data intact while this device is recovered.',
+  'local-key-mismatch': 'This installation’s encryption key differs from Central’s trusted-device record. Retry cannot open its existing envelope. Keep this app’s data intact while this device is recovered.',
+  'local-key-unavailable': 'This installation could not read its saved encryption key. Check that this app’s local storage is available, then retry. Keep this app’s data intact.',
+  'access-denied': 'Central denied this device’s DM key request. Check its trust and account verification in Account & Security, then retry.',
+  'check-failed': 'Could not fetch this device’s DM key from Central. Check the connection and retry.',
+  'decrypt-failed': 'This device’s saved encryption keys match Central, but the DM envelope could not be decrypted. Keep this app’s data intact and report this error.',
+};
+export type PendingDMMessage = {
+  id: string;
+  conversationId: string;
+  text: string;
+  attachmentCount: number;
+  status: 'awaiting' | 'unconfirmed' | 'failed';
+  /** Server's reason, for a 'failed' send. */
+  error?: string;
+};
+
+// A send that died on the wire (no HTTP response) may still have been stored,
+// so it is shown as unconfirmed instead of being restored for a resend.
+function isDeliveryUnconfirmed(err: unknown): boolean {
+  return axios.isAxiosError(err) && !err.response;
+}
+
+function makePendingDmId(): string {
+  return `dm-pending-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+}
+
 export function DMView() {
   const emptyNsfwTags = { gore: false, blood: false, lewd: false, spoiler: false } as const;
   const [messageText, setMessageText] = useState('');
   const [selectedAttachments, setSelectedAttachments] = useState<File[]>([]);
   const [selectedAttachmentNsfwTags, setSelectedAttachmentNsfwTags] = useState<{ gore: boolean; blood: boolean; lewd: boolean; spoiler: boolean }>({ ...emptyNsfwTags });
   const [attachmentError, setAttachmentError] = useState<string | null>(null);
+  // Local "awaiting arrival" boxes for in-flight sends (see handleSend).
+  const [pendingDmMessages, setPendingDmMessages] = useState<PendingDMMessage[]>([]);
+  const sendInFlightRef = useRef(false);
+  const dmRetryArgsRef = useRef(new Map<string, { otherUserId: string; text: string; attachments: File[] | null; nsfwTags: string[] }>());
   const { status: compressionStatus, summary: compressionSummary, fitToLimit, cancel: cancelCompression } = useUploadCompression();
   const [attachmentOverflowQueue, setAttachmentOverflowQueue] = useState<File[]>([]);
   const [overflowModalOpen, setOverflowModalOpen] = useState(false);
@@ -136,9 +173,18 @@ export function DMView() {
   const [typingTimeout, setTypingTimeout] = useState<number | null>(null);
   const [showE2EInfo, setShowE2EInfo] = useState(false);
   const [dmEncryptionState, setDmEncryptionState] = useState<DMEncryptionState | undefined>(undefined);
+  const [dmEncryptionConversationId, setDmEncryptionConversationId] = useState<string | null>(null);
+  const [startingDmKey, setStartingDmKey] = useState(false);
+  const [startDmKeyError, setStartDmKeyError] = useState<string | null>(null);
+  const [dmActiveSuite, setDmActiveSuite] = useState<'v2' | 'v3' | null>(null);
+  const [dmEncryptionError, setDmEncryptionError] = useState<string | null>(null);
+  const [dmLockedKeyIssue, setDmLockedKeyIssue] = useState<DMLockedKeyIssue | null>(null);
+  const [retryingDmKey, setRetryingDmKey] = useState(false);
   const [localDeviceTrustState, setLocalDeviceTrustState] = useState<string | null>(null);
   const [keyHoldersBlocked, setKeyHoldersBlocked] = useState(false);
   const [needsKeyShareProof, setNeedsKeyShareProof] = useState(false);
+  const [verifyingDevice, setVerifyingDevice] = useState(false);
+  const [verifyDeviceError, setVerifyDeviceError] = useState<string | null>(null);
   const [peerKeyRecoveryPending, setPeerKeyRecoveryPending] = useState(false);
   const [showRetentionSettings, setShowRetentionSettings] = useState(false);
   const [otherUserTyping, setOtherUserTyping] = useState(false);
@@ -819,6 +865,22 @@ const handlePrivacyModeSelection = useCallback((privacyMode: boolean) => {
     }
   }, [messages, scrollToBottom]);
 
+  // A new send always jumps to its pending box at the bottom.
+  const activePendingDmMessages = useMemo(
+    () => pendingDmMessages.filter((m) => m.conversationId === activeConversationId),
+    [pendingDmMessages, activeConversationId],
+  );
+  const activePendingCount = activePendingDmMessages.length;
+  const prevPendingCountRef = useRef(0);
+  useEffect(() => {
+    const grew = activePendingCount > prevPendingCountRef.current;
+    prevPendingCountRef.current = activePendingCount;
+    if (!grew) return;
+    shouldStickToBottomRef.current = true;
+    const raf = requestAnimationFrame(() => scrollToBottom('smooth'));
+    return () => cancelAnimationFrame(raf);
+  }, [activePendingCount, scrollToBottom]);
+
   // Keep typing indicator visible if user is already reading at the bottom
   useEffect(() => {
     if (otherUserTyping && shouldStickToBottomRef.current) {
@@ -885,36 +947,78 @@ const handlePrivacyModeSelection = useCallback((privacyMode: boolean) => {
   // the previous chat, then resolve the real state from the key manifest.
   useEffect(() => {
     setDmEncryptionState(undefined);
+    setDmEncryptionConversationId(null);
+    setStartDmKeyError(null);
+    setDmActiveSuite(null);
+    setDmEncryptionError(null);
+    setDmLockedKeyIssue(null);
+    setRetryingDmKey(false);
     setLocalDeviceTrustState(null);
     setKeyHoldersBlocked(false);
     setNeedsKeyShareProof(false);
+    setVerifyDeviceError(null);
   }, [activeConversationId]);
   useEffect(() => {
     if (!activeConversationId || isOfficialSystemDM) return;
     let cancelled = false;
-    (async () => {
+    let requestRevision = 0;
+    const refresh = async () => {
+      const revision = ++requestRevision;
       try {
         const manifest = await fetchDMKeyManifest(activeConversationId);
         const deviceId = getLocalDeviceId();
         const localDevice = manifest.devices.find((device) => device.id === deviceId);
         let encryptionState = deriveDMEncryptionState(manifest, deviceId);
+        const suite = activeDMSuite(manifest);
+        const hasEnvelope = manifest.activeKeyVersion != null
+          && Boolean(localDevice?.hasWrappedKeyVersions.includes(manifest.activeKeyVersion));
+        let lockedIssue: DMLockedKeyIssue | null = null;
         if (encryptionState === 'synced' && manifest.activeKeyVersion != null) {
           // A server envelope alone does not prove that this device can unwrap it.
-          const secret = await loadConversationSecretForCurrentDevice(activeConversationId, manifest.activeKeyVersion)
-            .catch(() => null);
-          if (!secret) encryptionState = 'locked';
+          try {
+            const secret = await loadConversationSecretForCurrentDevice(activeConversationId, manifest.activeKeyVersion);
+            if (!secret) encryptionState = 'locked';
+          } catch (error) {
+            encryptionState = 'locked';
+            const status = axios.isAxiosError(error) ? error.response?.status : undefined;
+            const failure = status === 401 || status === 403 ? 'denied'
+              : axios.isAxiosError(error) ? 'request' : 'unwrap';
+            const localKeys = failure === 'unwrap' && localDevice
+              ? await compareLocalDmDevicePublicKeys(localDevice).catch(() => null) : null;
+            lockedIssue = classifyLockedDMKey({ suite, registeredPq: Boolean(localDevice?.dmPqPublicKey),
+              hasEnvelope, localKeys, failure });
+          }
         }
-        if (!cancelled) {
+        if (encryptionState === 'locked' && !lockedIssue) {
+          lockedIssue = classifyLockedDMKey({ suite, registeredPq: Boolean(localDevice?.dmPqPublicKey), hasEnvelope });
+        }
+        if (!cancelled && revision === requestRevision) {
           setDmEncryptionState(encryptionState);
+          setDmEncryptionConversationId(activeConversationId);
+          setDmActiveSuite(suite);
+          setDmEncryptionError(null);
+          setDmLockedKeyIssue(lockedIssue);
+          setRetryingDmKey(false);
           setLocalDeviceTrustState(localDevice?.dmTrustState ?? null);
           setKeyHoldersBlocked(encryptionState === 'locked' && areAllKeyHoldersBlocked(manifest));
           setNeedsKeyShareProof(encryptionState === 'synced' && needsProofToShareDMKey(manifest, deviceId));
         }
-      } catch {
-        // Keep the badge neutral when the manifest cannot be checked.
+      } catch (error) {
+        if (!cancelled && revision === requestRevision) {
+          // A failed or rolled-back manifest must not leave a previously seen
+          // V3 badge (or an unlocked chat) visible as the current state.
+          setDmEncryptionState(undefined);
+          setDmEncryptionConversationId(null);
+          setDmActiveSuite(null);
+          setDmEncryptionError(error instanceof Error ? error.message : 'Could not check this DM’s encryption status.');
+          setDmLockedKeyIssue(null);
+          setRetryingDmKey(false);
+        }
       }
-    })();
-    return () => { cancelled = true; };
+    };
+    void refresh();
+    const interval = window.setInterval(() => { void refresh(); }, 30_000);
+    return () => { cancelled = true; window.clearInterval(interval); };
   }, [activeConversationId, keyUpdateRevision, isOfficialSystemDM]);
 
   // A key-holder may be offline when this DM first opens. Keep requesting the
@@ -1198,6 +1302,48 @@ const handlePrivacyModeSelection = useCallback((privacyMode: boolean) => {
   }, [expressionStateByServer]);
 
 
+  // Sends the DM behind a pending box. A send the server rejected stays as a
+  // red box with Retry; one lost on the wire (no response) is shown as
+  // unconfirmed with Dismiss only, since Central may have stored it already.
+  const runPendingDmSend = (pendingId: string) => {
+    const args = dmRetryArgsRef.current.get(pendingId);
+    if (!args) {
+      setPendingDmMessages((current) => current.filter((m) => m.id !== pendingId));
+      return;
+    }
+    sendInFlightRef.current = true;
+    setPendingDmMessages((current) => current.map((m) => m.id === pendingId ? { ...m, status: 'awaiting', error: undefined } : m));
+    void sendMessage(args.otherUserId, args.text, args.attachments, args.nsfwTags).then(
+      () => {
+        dmRetryArgsRef.current.delete(pendingId);
+        setPendingDmMessages((current) => current.filter((m) => m.id !== pendingId));
+      },
+      (err: unknown) => {
+        const unconfirmed = isDeliveryUnconfirmed(err);
+        if (unconfirmed) dmRetryArgsRef.current.delete(pendingId);
+        setPendingDmMessages((current) => current.map((m) => m.id === pendingId
+          ? {
+            ...m,
+            status: unconfirmed ? 'unconfirmed' : 'failed',
+            error: unconfirmed ? undefined : (err instanceof Error ? err.message : 'Failed to send message'),
+          }
+          : m));
+      },
+    ).finally(() => {
+      sendInFlightRef.current = false;
+    });
+  };
+
+  const retryPendingDm = (pendingId: string) => {
+    if (sendInFlightRef.current) return;
+    runPendingDmSend(pendingId);
+  };
+
+  const dismissPendingDm = (pendingId: string) => {
+    dmRetryArgsRef.current.delete(pendingId);
+    setPendingDmMessages((current) => current.filter((m) => m.id !== pendingId));
+  };
+
   const handleSend = async (e?: React.FormEvent | React.MouseEvent) => {
     e?.preventDefault();
     if ((!messageText.trim() && selectedAttachments.length === 0) || !activeConversation || loading || isMessagingBlocked) return;
@@ -1269,13 +1415,23 @@ const handlePrivacyModeSelection = useCallback((privacyMode: boolean) => {
         .filter(([, enabled]) => enabled)
         .map(([tag]) => tag))
       : [];
-    try {
-      await sendMessage(activeConversation.otherUserId, normalizedMessageText, selectedAttachments.length > 0 ? selectedAttachments : null, nsfwTags);
-    } catch (err: unknown) {
-      const msg = err instanceof Error ? err.message : 'Failed to send message';
-      setAttachmentError(msg);
-      return;
-    }
+    // One send at a time: a second Enter during a laggy send would post twice.
+    if (sendInFlightRef.current) return;
+    const pendingId = makePendingDmId();
+    dmRetryArgsRef.current.set(pendingId, {
+      otherUserId: activeConversation.otherUserId,
+      text: normalizedMessageText,
+      attachments: selectedAttachments.length > 0 ? selectedAttachments : null,
+      nsfwTags,
+    });
+    setPendingDmMessages((current) => [...current, {
+      id: pendingId,
+      conversationId: activeConversation.id,
+      text: messageText.trim(),
+      attachmentCount: selectedAttachments.length,
+      status: 'awaiting',
+    }]);
+    runPendingDmSend(pendingId);
     setMessageText('');
     composerRef.current?.clear();
     requestAnimationFrame(() => composerRef.current?.focus());
@@ -1439,6 +1595,26 @@ const handlePrivacyModeSelection = useCallback((privacyMode: boolean) => {
       if (e.key === 'Escape') {
         e.preventDefault();
         setMentionOpen(false);
+        return;
+      }
+    }
+
+    // ArrowUp in an empty composer edits your last message in this DM.
+    if (
+      e.key === 'ArrowUp' && !e.shiftKey && !e.altKey && !e.ctrlKey && !e.metaKey &&
+      !messageText.trim() && selectedAttachments.length === 0
+    ) {
+      const selfIds = new Set(
+        [user?.id, user?.serverUserId].filter((value): value is string => typeof value === 'string' && value.length > 0)
+      );
+      for (let i = messages.length - 1; i >= 0; i--) {
+        const candidate = messages[i];
+        if (!selfIds.has(candidate.senderId) || candidate.scheduledAt) continue;
+        const parsed = parseDmContextText(candidate.text ?? '');
+        const body = parsed ? parsed.bodyText : (candidate.text ?? '');
+        if (!body.trim()) continue; // attachment-only messages have nothing to edit
+        e.preventDefault();
+        void handleEdit(candidate);
         return;
       }
     }
@@ -1870,6 +2046,9 @@ const handlePrivacyModeSelection = useCallback((privacyMode: boolean) => {
           } : null}
           hoveredMessageId={hoveredMessageId}
           setHoveredMessageId={setHoveredMessageId}
+          pendingMessages={activePendingDmMessages}
+          onDismissPending={dismissPendingDm}
+          onRetryPending={retryPendingDm}
           editingMessageId={editingMessageId}
           editDraft={editDraft}
           setEditDraft={setEditDraft}
@@ -2152,6 +2331,156 @@ const handlePrivacyModeSelection = useCallback((privacyMode: boolean) => {
     setHighlightedMessageId(null);
   };
 
+  const accessMode = dmAccessMode({
+    conversationId: activeConversationId,
+    resolvedConversationId: dmEncryptionConversationId,
+    encryptionState: dmEncryptionState,
+    trustState: localDeviceTrustState,
+    needsKeyShareProof,
+    isOfficialSystemDM,
+  });
+  const needsV3DeviceSetup = accessMode === 'recovery' && localDeviceTrustState === 'trusted'
+    && dmLockedKeyIssue === 'setup-v3';
+  const hasLostDeviceKey = dmLockedKeyIssue === 'local-key-missing' || dmLockedKeyIssue === 'local-key-mismatch';
+  const showRetrySync = Boolean(dmEncryptionError)
+    || (accessMode === 'recovery' && dmEncryptionState === 'locked' && !needsV3DeviceSetup);
+  const accessPage = accessMode === 'chat' ? null : (
+    <div role="region" aria-label="Encrypted DM access" className="flex-1 min-h-0 overflow-y-auto px-4 py-6">
+      <div className="mx-auto w-full max-w-2xl rounded-2xl border border-violet-500/20 bg-bg-elevated p-5 shadow-lg sm:p-7">
+        <span className="mb-4 flex h-11 w-11 items-center justify-center rounded-xl bg-violet-500/15 text-violet-200">
+          <Lock className="h-6 w-6" aria-hidden="true" />
+        </span>
+        <h2 className="text-xl font-semibold text-text-primary">
+          {dmEncryptionError ? 'Could not verify this DM’s encryption'
+            : accessMode === 'checking' ? 'Checking this DM’s encryption'
+            : accessMode === 'verify' ? 'Verify this device with your passkey'
+            : localDeviceTrustState !== 'trusted' ? 'Trust this device to open this DM'
+              : dmEncryptionState === 'pending'
+                ? canInitiateDMV3() ? 'This new DM needs V3 setup' : 'Start this encrypted DM'
+                : needsV3DeviceSetup ? 'Finish V3 setup on this device'
+                  : hasLostDeviceKey ? 'This device’s saved key needs repair'
+                    : dmLockedKeyIssue === 'awaiting-share' ? 'Waiting for this device’s DM key'
+                      : dmActiveSuite === 'v3' ? 'This device needs the V3 DM key' : 'This device needs the DM key'}
+        </h2>
+        <p className="mt-2 text-sm text-text-secondary">
+          {dmEncryptionError
+            ? 'The current DM key and encryption version could not be verified. Messages stay closed until the check succeeds.'
+            : accessMode === 'checking'
+            ? 'Checking this device’s trust and the current conversation key before showing messages.'
+            : accessMode === 'verify'
+              ? 'This device needs a fresh passkey check before it can share the V3 DM key. Verify to continue.'
+            : localDeviceTrustState !== 'trusted'
+                ? 'Verify your account in Account & Security to approve this device. A trusted device with the DM key must then share it.'
+              : dmEncryptionState === 'pending'
+                ? canInitiateDMV3()
+                  ? 'Both people need trusted V3-ready devices. Starting this DM will create a V3 key.'
+                  : 'Both people need trusted devices with DM keys. This build starts a V2 DM, which can upgrade to V3 later.'
+                : needsV3DeviceSetup ? 'Finish the device update below to open this conversation.'
+                : dmLockedKeyIssue ? LOCKED_DM_EXPLANATIONS[dmLockedKeyIssue]
+                  : 'This device cannot unlock the current conversation key. Ask a trusted key-holding device to sync it, then retry.'}
+        </p>
+        {dmEncryptionError && <p role="alert" className="mt-3 text-sm text-red-300">{dmEncryptionError}</p>}
+        {accessMode === 'recovery' && hasLostDeviceKey && <p className="mt-3 text-xs text-amber-200">
+          Account verification proves ownership. A 2FA code or passkey cannot recreate a lost DM key.
+        </p>}
+        {!needsV3DeviceSetup && <div className="mt-5 flex flex-wrap gap-2">
+          {accessMode === 'verify' && <>
+            <button type="button" disabled={verifyingDevice}
+              className="rounded bg-violet-600 px-3 py-2 text-sm font-medium text-white hover:bg-violet-500 disabled:opacity-50"
+              onClick={() => {
+                if (!activeConversationId || verifyingDevice) return;
+                const conversationId = activeConversationId;
+                setVerifyingDevice(true);
+                setVerifyDeviceError(null);
+                // Central only records a proof for this device from its own
+                // passkey (a 2FA code can re-trust other devices, not this one).
+                void verifyCurrentDeviceForKeySharing()
+                  .then(() => syncKnownConversationKeys(conversationId))
+                  .then(() => {
+                    if (useDMStore.getState().activeConversationId === conversationId) {
+                      useDMKeyHealthStore.getState().markConversationKeysUpdated(conversationId);
+                    }
+                  })
+                  .catch((error: unknown) => {
+                    if (useDMStore.getState().activeConversationId === conversationId) {
+                      setVerifyDeviceError(error instanceof Error ? error.message : 'Could not verify this device. Please try again.');
+                    }
+                  })
+                  .finally(() => setVerifyingDevice(false));
+              }}>
+              {verifyingDevice ? 'Verifying…' : 'Verify with passkey'}
+            </button>
+            <button type="button"
+              className="rounded border border-border px-3 py-2 text-sm text-text-primary hover:bg-surface-1"
+              onClick={() => openModal('profileSettings', { initialTab: 'account-security' })}>
+              Account &amp; Security
+            </button>
+          </>}
+          {accessMode === 'recovery' && dmEncryptionState === 'pending' && localDeviceTrustState === 'trusted' && (
+            <button type="button" disabled={startingDmKey}
+              className="rounded bg-violet-600 px-3 py-2 text-sm font-medium text-white hover:bg-violet-500 disabled:opacity-50"
+              onClick={() => {
+                if (!activeConversationId || startingDmKey) return;
+                const conversationId = activeConversationId;
+                setStartingDmKey(true);
+                setStartDmKeyError(null);
+                void getConversationSecretForSend(conversationId).then((result) => {
+                  if (!result) throw new Error('Both people need trusted devices with encryption keys before this DM can start.');
+                  if (useDMStore.getState().activeConversationId === conversationId) {
+                    useDMKeyHealthStore.getState().markConversationKeysUpdated(conversationId);
+                  }
+                }).catch((error: unknown) => {
+                  if (useDMStore.getState().activeConversationId === conversationId) {
+                    setStartDmKeyError(error instanceof Error ? error.message : 'Could not start this encrypted DM.');
+                  }
+                }).finally(() => setStartingDmKey(false));
+              }}>
+              {startingDmKey ? 'Starting…' : 'Start encrypted DM'}
+            </button>
+          )}
+          {showRetrySync && <button type="button" disabled={retryingDmKey}
+            className="rounded-lg bg-violet-600 px-4 py-2 text-sm font-medium text-white hover:bg-violet-500 disabled:opacity-50"
+            onClick={() => {
+              if (!activeConversationId || retryingDmKey) return;
+              setRetryingDmKey(true);
+              if (dmEncryptionState === 'locked') {
+                getSocket(AUTH_BASE)?.emit('dm:keys:request', {
+                  conversationId: activeConversationId,
+                  deviceId: getLocalDeviceId(),
+                });
+              }
+              useDMKeyHealthStore.getState().markConversationKeysUpdated(activeConversationId);
+            }}>
+            {retryingDmKey ? 'Checking…' : 'Retry sync'}
+          </button>}
+          {accessMode === 'recovery' && !needsV3DeviceSetup && <button type="button"
+            className="rounded-lg border border-border px-4 py-2 text-sm text-text-secondary hover:bg-surface-1 hover:text-text-primary"
+            onClick={() => openModal('profileSettings', { initialTab: 'account-security' })}>
+            Account &amp; Security
+          </button>}
+        </div>}
+        {startDmKeyError && accessMode === 'recovery' && <p role="alert" className="mt-3 text-sm text-red-300">{startDmKeyError}</p>}
+        {verifyDeviceError && accessMode === 'verify' && <p role="alert" className="mt-3 text-sm text-red-300">{verifyDeviceError}</p>}
+        {accessMode === 'recovery' && (
+          <div className="mt-5 space-y-3">
+            {dmEncryptionState === 'locked' && keyHoldersBlocked && <DMKeyRetrustBanner />}
+            {(dmEncryptionState === 'pending' || (dmEncryptionState === 'locked' && dmActiveSuite === 'v3'))
+              && localDeviceTrustState === 'trusted' && activeConversationId && <DMV3UpgradeBanner
+              key={activeConversationId} conversationId={activeConversationId}
+              otherUsername={activeConversation.otherDisplayName || activeConversation.otherUsername}
+              onOpenAccountSecurity={() => openModal('profileSettings', { initialTab: 'account-security' })}
+            />}
+            {activeConversationId && !needsV3DeviceSetup && <DMKeyRecoveryPanel
+              conversationId={activeConversationId}
+              otherUsername={activeConversation.otherDisplayName || activeConversation.otherUsername}
+              onIncomingChange={setPeerKeyRecoveryPending}
+            />}
+          </div>
+        )}
+      </div>
+    </div>
+  );
+
   return (
     <div ref={dmViewRef} className="flex-1 flex flex-col h-full relative">
       <DMConversationHeader
@@ -2173,9 +2502,12 @@ const handlePrivacyModeSelection = useCallback((privacyMode: boolean) => {
         onShowEncryptionInfo={() => { if (!isOfficialSystemDM) setShowE2EInfo(true); }}
         onShowRetentionSettings={() => { if (!isOfficialSystemDM) setShowRetentionSettings(true); }}
         encryptionState={isOfficialSystemDM ? 'synced' : dmEncryptionState}
+        encryptionSuite={dmActiveSuite}
+        encryptionError={dmEncryptionError}
+        deviceTrusted={localDeviceTrustState === 'trusted'}
         onAudioCall={isOfficialSystemDM ? undefined : handleAudioCall}
-        onSearch={() => setSearchOpen(true)}
-        hideCallButtons={isOfficialSystemDM || hasActiveCall || hasRingingCall}
+        onSearch={accessMode === 'chat' ? () => setSearchOpen(true) : undefined}
+        hideCallButtons={isOfficialSystemDM || accessMode !== 'chat' || hasActiveCall || hasRingingCall}
         isInCall={hasActiveCall || hasRingingCall}
         isRinging={hasRingingCall}
         remoteCallState={activeCallForConversation ? {
@@ -2204,26 +2536,12 @@ const handlePrivacyModeSelection = useCallback((privacyMode: boolean) => {
         />
       )}
 
-      {(dmEncryptionState === 'locked' || unavailableMessages > 0) && (
+      {accessMode === 'chat' && unavailableMessages > 0 && (
         <div role="status" className="mx-4 mt-2 px-3 py-2 rounded border border-red-500/40 bg-red-500/10 text-red-200 text-sm">
-          <strong>
-            {unavailableMessages > 0
-              ? `${unavailableMessages} encrypted ${unavailableMessages === 1 ? 'message is' : 'messages are'} unavailable on this device.`
-              : 'Encrypted messages are unavailable on this device.'}
-          </strong>{' '}
-          {localDeviceTrustState !== 'trusted'
-            ? 'Approve this device with a physical security key or from a trusted session in Account & Security. A key-holding device must then share the DM key.'
-            : 'Waiting for a key-holding device to share the conversation key. If that device shows a passkey warning, verify it again in Account & Security.'}
+          <strong>{unavailableMessages} encrypted {unavailableMessages === 1 ? 'message is' : 'messages are'} unavailable on this device.</strong>
           <button
             type="button"
             className="ml-2 underline font-medium hover:text-white"
-            onClick={() => openModal('profileSettings', { initialTab: 'account-security' })}
-          >
-            Account &amp; Security
-          </button>
-          <button
-            type="button"
-            className="ml-3 underline font-medium hover:text-white"
             onClick={() => {
               if (!activeConversationId) return;
               void useDMStore.getState().loadMessages(activeConversationId).finally(() => {
@@ -2235,27 +2553,21 @@ const handlePrivacyModeSelection = useCallback((privacyMode: boolean) => {
           </button>
         </div>
       )}
-      {dmEncryptionState === 'locked' && keyHoldersBlocked && <DMKeyRetrustBanner />}
-      {activeConversationId && activeConversation && (
+      {accessMode === 'chat' && activeConversationId && !isOfficialSystemDM && (
+        <DMV3UpgradeBanner
+          key={activeConversationId}
+          conversationId={activeConversationId}
+          otherUsername={activeConversation.otherDisplayName || activeConversation.otherUsername}
+          onOpenAccountSecurity={() => openModal('profileSettings', { initialTab: 'account-security' })}
+        />
+      )}
+      {accessMode === 'chat' && activeConversationId && (
         <DMKeyRecoveryPanel
           conversationId={activeConversationId}
           otherUsername={activeConversation.otherDisplayName || activeConversation.otherUsername}
           onIncomingChange={setPeerKeyRecoveryPending}
         />
       )}
-      {needsKeyShareProof && (
-        <div role="status" className="mx-4 mt-2 px-3 py-2 rounded border border-amber-500/40 bg-amber-500/10 text-amber-200 text-sm">
-          This device has the DM key, but its passkey proof has expired. Verify this device to share the key with your other trusted devices.
-          <button
-            type="button"
-            className="ml-2 underline font-medium hover:text-white"
-            onClick={() => openModal('profileSettings', { initialTab: 'account-security' })}
-          >
-            Verify device
-          </button>
-        </div>
-      )}
-
       <DMRetentionBanners
         requestSent={requestSent}
         requestedDays={requestedDays}
@@ -2272,7 +2584,7 @@ const handlePrivacyModeSelection = useCallback((privacyMode: boolean) => {
       />
 
       <ChatSearchPanel
-        open={searchOpen}
+        open={searchOpen && accessMode === 'chat'}
         onClose={handleCloseSearch}
         dmMessages={messages}
         selfId={user?.id}
@@ -2299,10 +2611,10 @@ const handlePrivacyModeSelection = useCallback((privacyMode: boolean) => {
             selfName={selfCallDisplayName}
             otherName={remoteCallDisplayName}
           />
-          {dmChatContent}
+          {accessMode === 'chat' ? dmChatContent : accessPage}
         </div>
       ) : (
-        dmChatContent
+        accessMode === 'chat' ? dmChatContent : accessPage
       )}
 
       <DMEncryptionInfoModal
@@ -2310,6 +2622,8 @@ const handlePrivacyModeSelection = useCallback((privacyMode: boolean) => {
         onClose={() => setShowE2EInfo(false)}
         retentionDays={retentionDays}
         encryptionState={dmEncryptionState}
+        suite={dmActiveSuite}
+        encryptionError={dmEncryptionError}
       />
 
       <DMRetentionSettingsModal

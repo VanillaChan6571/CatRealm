@@ -1,5 +1,5 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
-import { ActivityIndicator, Alert, Animated, Modal, Pressable as RNPressable, ScrollView, StyleSheet, TextInput, View } from 'react-native';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { ActivityIndicator, Alert, Animated, Modal, Platform, Pressable as RNPressable, ScrollView, StyleSheet, TextInput, View } from 'react-native';
 import { CachedImage } from './CachedImage';
 import { realmScope } from '@/lib/imageCache';
 import AsyncStorage from '@react-native-async-storage/async-storage';
@@ -137,8 +137,17 @@ export function MessageActionSheet({
   const borderSpin = useState(() => new Animated.Value(0))[0];
   const isAnimatingRef = useRef(false);
   const presentationModeRef = useRef<'desktop' | 'sheet' | null>(null);
-  // Captured before onClose() fires so the picker still has the correct message context.
+  // Captured before onClose() fires so the next sheet still has the correct message context.
   const savedOnReactRef = useRef<((token: string) => void) | undefined>(undefined);
+  const savedOnEditRef = useRef<((nextText: string) => void | Promise<void>) | undefined>(undefined);
+  const pendingSheetRef = useRef<'reaction' | 'edit' | null>(null);
+  const openPendingSheetAfterActionSheetCloses = useCallback(() => {
+    const pending = pendingSheetRef.current;
+    if (!pending) return;
+    pendingSheetRef.current = null;
+    if (pending === 'reaction') setReactionPickerOpen(true);
+    else setEditOpen(true);
+  }, []);
   const allowedExpressionLookup = useMemo(
     () => filterExpressionLookup(expressionLookup, serverUrl, canUseExternalEmotes, canUseExternalStickers),
     [expressionLookup, serverUrl, canUseExternalEmotes, canUseExternalStickers],
@@ -151,6 +160,14 @@ export function MessageActionSheet({
   }
 
   const useDesktopPresentation = (presentationModeRef.current ?? (isDesktopLike ? 'desktop' : 'sheet')) === 'desktop';
+
+  // React Native's desktop-style Modal only reports onDismiss on iOS. On Android,
+  // let its fade finish before mounting the next sheet's Modal.
+  useEffect(() => {
+    if (open || !useDesktopPresentation || Platform.OS === 'ios' || !pendingSheetRef.current) return;
+    const timer = setTimeout(openPendingSheetAfterActionSheetCloses, 400);
+    return () => clearTimeout(timer);
+  }, [open, useDesktopPresentation, openPendingSheetAfterActionSheetCloses]);
 
   useEffect(() => {
     let cancelled = false;
@@ -288,7 +305,9 @@ export function MessageActionSheet({
     label: t('chat.editMessage'),
     onPress: () => {
       setEditDraft(initialEditText);
-      setEditOpen(true);
+      savedOnEditRef.current = onEdit;
+      pendingSheetRef.current = 'edit';
+      onClose();
     },
   });
   if (onReply) actionRows.push({ key: 'reply', label: t('chat.reply'), onPress: onReply });
@@ -349,10 +368,12 @@ export function MessageActionSheet({
             ))
           )}
           <Pressable
+            accessibilityRole="button"
+            accessibilityLabel="Choose a reaction"
             style={[styles.recentBtn, { marginLeft: 'auto', backgroundColor: theme.colors.bgElev2, borderColor: theme.colors.accent }]}
             onPress={() => {
               savedOnReactRef.current = onReact;
-              setReactionPickerOpen(true);
+              pendingSheetRef.current = 'reaction';
               onClose();
             }}
           >
@@ -407,12 +428,8 @@ export function MessageActionSheet({
             <Pressable
               key={action.key}
               onPress={() => {
-                if (action.key === 'edit') {
-                  action.onPress?.();
-                  return;
-                }
                 action.onPress?.();
-                onClose();
+                if (action.key !== 'edit') onClose();
               }}
               style={[
                 styles.actionBtn,
@@ -442,10 +459,12 @@ export function MessageActionSheet({
     <>
     {useDesktopPresentation ? (
       <Modal
+        testID="message-action-modal"
         visible={open}
         transparent
         animationType="fade"
         onRequestClose={onClose}
+        onDismiss={openPendingSheetAfterActionSheetCloses}
         statusBarTranslucent
         supportedOrientations={['portrait', 'portrait-upside-down', 'landscape', 'landscape-left', 'landscape-right']}
       >
@@ -457,7 +476,7 @@ export function MessageActionSheet({
         </View>
       </Modal>
     ) : (
-      <Sheet open={open} onClose={onClose} maxHeightFraction={0.72}>
+      <Sheet open={open} onClose={onClose} onClosed={openPendingSheetAfterActionSheetCloses} maxHeightFraction={0.72}>
         {innerContent}
       </Sheet>
     )}
@@ -472,7 +491,7 @@ export function MessageActionSheet({
         react?.(serializedToken ?? displayToken);
       }}
     />
-    <Sheet open={editOpen} onClose={() => setEditOpen(false)} maxHeightFraction={0.42}>
+    <Sheet open={editOpen} onClose={() => { setEditOpen(false); savedOnEditRef.current = undefined; }} maxHeightFraction={0.42}>
       <View style={styles.editWrap}>
         <Text variant="subtitle" style={styles.editTitle}>{t('chat.editMessage')}</Text>
         <TextInput
@@ -493,7 +512,7 @@ export function MessageActionSheet({
         <View style={styles.editActions}>
           <Pressable
             style={[styles.editBtn, { backgroundColor: theme.colors.bgElev2, borderColor: theme.colors.lineSoft }]}
-            onPress={() => setEditOpen(false)}
+            onPress={() => { setEditOpen(false); savedOnEditRef.current = undefined; }}
           >
             <Text variant="body">{t('common.cancel')}</Text>
           </Pressable>
@@ -503,9 +522,9 @@ export function MessageActionSheet({
               const next = editDraft.trim();
               if (!next) return;
               try {
-                await onEdit?.(next);
+                await savedOnEditRef.current?.(next);
                 setEditOpen(false);
-                onClose();
+                savedOnEditRef.current = undefined;
               } catch (error) {
                 Alert.alert(t('common.error'), error instanceof Error ? error.message : t('chat.sendFailedMsg'));
               }

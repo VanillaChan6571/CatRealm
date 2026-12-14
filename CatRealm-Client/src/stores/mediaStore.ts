@@ -2894,13 +2894,10 @@ export const useMediaStore = create<MediaState>((set, get) => ({
             return { participants, nativeRemoteVideoFrames };
           });
         } else if (event.type === 'active-speakers') {
-          const speakingIds = new Set(event.identities);
+          const speakingIds = new Set<string>(event.identities);
           void import('./voiceStore').then(({ useVoiceStore }) => {
-            const currentUsers = useVoiceStore.getState().users;
-            Object.keys(currentUsers).forEach((userId) => {
-              useVoiceStore.getState().setSpeaking(userId, speakingIds.has(userId));
-            });
-            });
+            useVoiceStore.getState().applyActiveSpeakers(speakingIds);
+          });
         } else if (event.type === 'video-preview') {
           if (event.kind === 'camera') set({ nativeCameraPreviewUrl: event.dataUrl });
           else set({ nativeScreenPreviewUrl: event.dataUrl });
@@ -3233,12 +3230,8 @@ export const useMediaStore = create<MediaState>((set, get) => ({
         })
         .on(RoomEvent.ActiveSpeakersChanged, (participants) => {
           const speakingIds = new Set(participants.map((participant) => participant.identity));
-          const voiceStore = import('./voiceStore');
-          void voiceStore.then(({ useVoiceStore }) => {
-            const currentUsers = useVoiceStore.getState().users;
-            Object.keys(currentUsers).forEach((userId) => {
-              useVoiceStore.getState().setSpeaking(userId, speakingIds.has(userId));
-            });
+          void import('./voiceStore').then(({ useVoiceStore }) => {
+            useVoiceStore.getState().applyActiveSpeakers(speakingIds);
           });
         });
 

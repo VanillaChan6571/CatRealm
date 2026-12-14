@@ -24,6 +24,7 @@ import { encryptDmAttachment } from '@/lib/dmAttachmentCrypto';
 import type { File as ExpoFile } from 'expo-file-system';
 import { buildSafetyMessageMetadata } from '@/lib/safetyMetadata';
 import { captureAccountSession } from '@/lib/accountSession';
+import { getLocalDeviceId } from '@/lib/deviceIdentity';
 import { canSendDM } from '@/lib/dmRequests';
 import { mergeDMMessagePage } from '@/lib/dmMessageCache';
 import { useBlockedUsersStore } from './blockedUsersStore';
@@ -119,6 +120,9 @@ function normalizeSystemText(message: ServerDMMessage, currentUserId?: string): 
   const systemType = message.system_type ?? message.systemType;
   if (systemType === 'dm_e2ee_upgraded') {
     return 'This DM began using V2 end-to-end encryption.';
+  }
+  if (systemType === 'dm_e2ee_v3_upgraded') {
+    return 'This DM began using V3 hybrid end-to-end encryption.';
   }
   if (systemType === 'dm_v1_history_deleted') {
     const count = normalizeSystemData(message)?.deletedCount;
@@ -234,6 +238,40 @@ async function mapServerMessage(
   };
 }
 
+function mapDMDecryptFailure(message: ServerDMMessage, conversationId: string, cause: unknown): DMMessage {
+  const response = (cause as { response?: { status?: number; headers?: Record<string, string> } })?.response;
+  const rateLimited = response?.status === 429;
+  const encryptedPayload = message.encrypted_payload ?? message.encryptedPayload;
+  const encryptedVersion = typeof encryptedPayload === 'string' ? getDMPayloadVersion(encryptedPayload) : null;
+  let failedKeyVersion: number | null = null;
+  if (typeof encryptedPayload === 'string') {
+    try {
+      const kid = (JSON.parse(encryptedPayload) as { kid?: unknown }).kid;
+      if (typeof kid === 'number' && Number.isSafeInteger(kid) && kid > 0) failedKeyVersion = kid;
+    } catch { /* The encrypted payload itself was malformed. */ }
+  }
+  const retryAfterSeconds = Number(response?.headers?.['retry-after']);
+  const retryAt = rateLimited ? Date.now() + Math.max(60, Number.isFinite(retryAfterSeconds) ? retryAfterSeconds : 60) * 1000 : null;
+  return {
+    id: message.id,
+    conversationId,
+    senderId: message.sender_id ?? message.senderId ?? '',
+    recipientId: message.recipient_id ?? message.recipientId ?? '',
+    text: rateLimited
+      ? '[Key sync is temporarily busy. Wait a minute, then retry this conversation.]'
+      : '[Unable to decrypt this message on this device. The encryption key may not be available yet. Try opening this conversation on another trusted device, then retry.]',
+    messageType: 'system',
+    systemType: 'decrypt_failed',
+    systemData: { encryptedVersion, keyVersion: failedKeyVersion, keySyncRateLimited: rateLimited, retryAt },
+    attachments: null,
+    nsfwTags: [],
+    reactions: [],
+    createdAt: normalizeCreatedAt(message),
+    delivered: Boolean(message.delivered),
+    read: false,
+  };
+}
+
 export interface DMPinnedEntry {
   messageId: string;
   pinnedBy: string;
@@ -261,6 +299,7 @@ export interface DMState {
   conversations: DMConversation[];
   messages: Record<string, DMMessage[]>;
   loading: Record<string, boolean>;
+  latestPageStatus: Partial<Record<string, 'ready' | 'error'>>;
   hasMore: Record<string, boolean>;
   oldestCursor: Record<string, number | null>;
   activeConversationId: string | null;
@@ -297,6 +336,7 @@ export const useDMStore = create<DMState>((set, get) => ({
   conversations: [],
   messages: {},
   loading: {},
+  latestPageStatus: {},
   hasMore: {},
   oldestCursor: {},
   activeConversationId: null,
@@ -429,103 +469,76 @@ export const useDMStore = create<DMState>((set, get) => ({
   fetchMessages: async (conversationId, before) => {
     if (get().loading[conversationId]) return;
     if (before && get().hasMore[conversationId] === false) return;
+    const conversation = get().conversations.find((c) => c.id === conversationId);
+    if (!conversation) return;
+    const session = captureAccountSession();
     const fetchSeq = (messageFetchSeq.get(conversationId) ?? 0) + 1;
     messageFetchSeq.set(conversationId, fetchSeq);
+    const isCurrentFetch = () => messageFetchSeq.get(conversationId) === fetchSeq && session.isCurrent();
     set((s) => ({ loading: { ...s.loading, [conversationId]: true } }));
     try {
-      const conversation = get().conversations.find((c) => c.id === conversationId);
-      if (!conversation) return;
       if (conversation.conversationKind !== 'official_system') {
         void (async () => {
           const manifest = await fetchDMKeyManifest(conversationId);
-          if (manifest.activeKeyVersion != null) {
+          if (isCurrentFetch() && manifest.activeKeyVersion != null) {
             const secret = await getLocalConversationSecret(conversationId, manifest.activeKeyVersion);
-            if (secret) scheduleTrustedDeviceKeySync(conversationId, manifest.activeKeyVersion, secret);
+            if (secret && isCurrentFetch()) scheduleTrustedDeviceKeySync(conversationId, manifest.activeKeyVersion, secret);
           }
         })().catch(() => {});
       }
       const limit = 50;
       const params: Record<string, unknown> = { limit };
       if (before) params.before = before;
-      const res = await createAuthenticatedApi().get<{
-        messages: ServerDMMessage[];
-        conversationId: string;
-      }>(
-        `/api/dms/${conversation.otherUserId}/messages`,
-        { params },
-      );
-      if (messageFetchSeq.get(conversationId) !== fetchSeq) return;
-      const auth = useAuthStore.getState();
-      const mapped: DMMessage[] = [];
-      let sawDecryptFailure = false;
-      const loadSecretOnce = createDMKeyBatchLoader((id, keyVersion) => {
-        if (useAuthStore.getState().user?.id !== auth.user?.id) return Promise.reject(new Error('Account changed'));
-        return loadConversationSecretForCurrentDevice(id, keyVersion);
-      });
-      for (const message of res.data.messages) {
-        if (messageFetchSeq.get(conversationId) !== fetchSeq) return;
-        try {
-          mapped.push(await mapServerMessage(
-            message,
-            res.data.conversationId,
-            auth.user?.id,
-            loadSecretOnce,
-          ));
-        } catch (cause) {
-          const response = (cause as { response?: { status?: number; headers?: Record<string, string> } })?.response;
-          const rateLimited = response?.status === 429;
-          if (!rateLimited) sawDecryptFailure = true;
-          const encryptedPayload = message.encrypted_payload ?? message.encryptedPayload;
-          const encryptedVersion = typeof encryptedPayload === 'string' ? getDMPayloadVersion(encryptedPayload) : null;
-          const retryAfterSeconds = Number(response?.headers?.['retry-after']);
-          const retryAt = rateLimited ? Date.now() + Math.max(60, Number.isFinite(retryAfterSeconds) ? retryAfterSeconds : 60) * 1000 : null;
-          mapped.push({
-            id: message.id,
-            conversationId: res.data.conversationId,
-            senderId: message.sender_id ?? message.senderId ?? '',
-            recipientId: message.recipient_id ?? message.recipientId ?? '',
-            text: rateLimited
-              ? '[Key sync is temporarily busy. Wait a minute, then retry this conversation.]'
-              : '[Unable to decrypt this message on this device. The encryption key may not be available yet. Try opening this conversation on another trusted device, then retry.]',
-            messageType: 'system',
-            systemType: 'decrypt_failed',
-            systemData: { encryptedVersion, keySyncRateLimited: rateLimited, retryAt },
-            attachments: null,
-            nsfwTags: [],
-            reactions: [],
-            createdAt: normalizeCreatedAt(message),
-            delivered: Boolean(message.delivered),
-            read: false,
-          });
-        }
-      }
-      if (messageFetchSeq.get(conversationId) !== fetchSeq) return;
-      const existing = get().messages[conversationId] ?? [];
-      // A fresh-page retry replaces failures it received and drops stale failed
-      // placeholders outside that page so they cannot pin the recovery banner.
-      const next = mergeDMMessagePage(existing, mapped, Boolean(before));
-      if (sawDecryptFailure && !before && Date.now() - (decryptRetryAt.get(conversationId) ?? 0) > DECRYPT_RETRY_MIN_GAP_MS) {
-        decryptRetryAt.set(conversationId, Date.now());
-        // A newly trusted device may receive its wrapped key moments after the first fetch.
-        // Retry once shortly so the screen heals without waiting for another user to type.
-        setTimeout(() => {
-          const current = get().messages[conversationId] ?? [];
-          if (current.some((message) => message.systemType === 'decrypt_failed')) {
-            void get().fetchMessages(conversationId);
+      const fetchPage = async () => {
+        const { data } = await createAuthenticatedApi().get<{ messages: ServerDMMessage[]; conversationId: string }>(
+          `/api/dms/${conversation.otherUserId}/messages`, { params },
+        );
+        const messages: DMMessage[] = [];
+        const loadSecretOnce = createDMKeyBatchLoader((id, keyVersion) => {
+          if (!isCurrentFetch()) return Promise.reject(new Error('DM fetch cancelled'));
+          return loadConversationSecretForCurrentDevice(id, keyVersion);
+        });
+        for (const message of data.messages) {
+          if (!isCurrentFetch()) return null;
+          try {
+            messages.push(await mapServerMessage(message, data.conversationId, session.user?.id, loadSecretOnce));
+          } catch (cause) {
+            messages.push(mapDMDecryptFailure(message, data.conversationId, cause));
           }
-        }, 1200);
+        }
+        return { messages, hasMore: data.messages.length >= limit };
+      };
+
+      let page = await fetchPage();
+      if (!page || !isCurrentFetch()) return;
+      const canRetry = page.messages.some((message) => message.systemType === 'decrypt_failed' && !message.systemData?.keySyncRateLimited);
+      if (canRetry && !before && Date.now() - (decryptRetryAt.get(conversationId) ?? 0) > DECRYPT_RETRY_MIN_GAP_MS) {
+        // A wrapped key may arrive moments after the first fetch. Keep the
+        // first page pending until that automatic retry has settled.
+        await new Promise<void>((resolve) => setTimeout(resolve, 1200));
+        if (!isCurrentFetch()) return;
+        decryptRetryAt.set(conversationId, Date.now());
+        page = await fetchPage().catch(() => null) ?? page;
       }
+      if (!isCurrentFetch()) return;
+      const next = mergeDMMessagePage(get().messages[conversationId] ?? [], page.messages, Boolean(before));
       const oldestCreatedAt = next[0]?.createdAt ?? null;
       set((s) => ({
         messages: { ...s.messages, [conversationId]: next },
-        hasMore: { ...s.hasMore, [conversationId]: res.data.messages.length >= limit },
+        loading: { ...s.loading, [conversationId]: false },
+        latestPageStatus: before ? s.latestPageStatus : { ...s.latestPageStatus, [conversationId]: 'ready' },
+        hasMore: { ...s.hasMore, [conversationId]: page.hasMore },
         oldestCursor: { ...s.oldestCursor, [conversationId]: oldestCreatedAt },
       }));
-      void import('@/stores/notificationStore').then(({ useNotificationStore }) => useNotificationStore.getState().hydrateDmPreviews());
+      void import('@/stores/notificationStore').then(({ useNotificationStore }) => {
+        if (session.isCurrent()) useNotificationStore.getState().hydrateDmPreviews();
+      }).catch(() => {});
     } catch {
-      // ignore
+      if (!before && isCurrentFetch() && get().latestPageStatus[conversationId] !== 'ready') {
+        set((s) => ({ latestPageStatus: { ...s.latestPageStatus, [conversationId]: 'error' } }));
+      }
     } finally {
-      if (messageFetchSeq.get(conversationId) === fetchSeq) {
+      if (messageFetchSeq.get(conversationId) === fetchSeq && get().loading[conversationId]) {
         set((s) => ({ loading: { ...s.loading, [conversationId]: false } }));
       }
     }
@@ -536,13 +549,15 @@ export const useDMStore = create<DMState>((set, get) => ({
     set((s) => {
       const messages = { ...s.messages };
       const loading = { ...s.loading };
+      const latestPageStatus = { ...s.latestPageStatus };
       const hasMore = { ...s.hasMore };
       const oldestCursor = { ...s.oldestCursor };
       delete messages[conversationId];
       delete loading[conversationId];
+      delete latestPageStatus[conversationId];
       delete hasMore[conversationId];
       delete oldestCursor[conversationId];
-      return { messages, loading, hasMore, oldestCursor };
+      return { messages, loading, latestPageStatus, hasMore, oldestCursor };
     });
   },
 
@@ -591,15 +606,36 @@ export const useDMStore = create<DMState>((set, get) => ({
     let acceptedByServer = false;
     try {
       const provisioned = await getConversationSecretForSend(convo.id);
-      if (!provisioned) throw new Error('Secure messaging is not ready. Both participants need an approved device before sending.');
+      if (!provisioned) throw new Error('V3 messaging is not ready. Both participants need approved, updated devices before sending.');
       const encryptedPayload = await encryptDMV2(text, provisioned.secret, convo.id, provisioned.keyVersion);
       const manifest = await fetchDMKeyManifest(convo.id);
       if (files.length > 0 && manifest.attachmentEncryptionV1Enabled !== true) {
         throw new Error('Encrypted DM attachments are not enabled yet. Your file was not uploaded.');
       }
       const encryptAttachments = files.length > 0;
-      if (encryptAttachments && manifest.devices.some((device) => device.dmTrustState === 'trusted' && device.dmPublicKey && !device.dmAttachmentE2eeV1)) {
-        throw new Error('A trusted device in this DM needs an update before encrypted files can be sent.');
+      if (encryptAttachments) {
+        if (manifest.activeKeyVersion !== provisioned.keyVersion) {
+          throw new Error('The DM key changed. Retry the file send.');
+        }
+        const senderDeviceId = await getLocalDeviceId();
+        if (!auth.isCurrent()) throw new Error('Account changed. Please retry from the current account.');
+        const senderUserId = auth.user?.id;
+        const activeKeyHolders = manifest.devices.filter((device) =>
+          device.dmTrustState === 'trusted' && Boolean(device.dmPublicKey)
+          && device.hasWrappedKeyVersions?.includes(provisioned.keyVersion)
+        );
+        const sendingHolder = activeKeyHolders.find((device) => device.id === senderDeviceId && device.userId === senderUserId);
+        if (!senderUserId || !sendingHolder
+          || ![senderUserId, convo.otherUserId].every((userId) => activeKeyHolders.some((device) => device.userId === userId))
+          || activeKeyHolders.some((device) => device.userId !== senderUserId && device.userId !== convo.otherUserId)) {
+          throw new Error('Both participants and this device need the active DM key before encrypted files can be sent.');
+        }
+        if (!sendingHolder.dmAttachmentE2eeV1) {
+          throw new Error('This device needs an update before it can send encrypted files.');
+        }
+        if (!activeKeyHolders.some((device) => device.userId === convo.otherUserId && device.dmAttachmentE2eeV1)) {
+          throw new Error('The other participant needs an updated trusted device before encrypted files can be sent.');
+        }
       }
       const previewTargets = manifest.devices.filter((device) =>
         device.userId === convo.otherUserId && device.dmTrustState === 'trusted' && device.pushCapable && device.notificationPublicKey
@@ -607,7 +643,7 @@ export const useDMStore = create<DMState>((set, get) => ({
       // Replies carry a [[crdmctx:…]] envelope; previews show only the reply's own text.
       const previewText = dmContextPreviewText(text);
       const safetyMetadata = buildSafetyMessageMetadata(text);
-      const notificationPreviewEnvelopes = (await Promise.all(previewTargets.map((device) =>
+      const notificationPreviewEnvelopes = manifest.activeSuite === 'v3' ? [] : (await Promise.all(previewTargets.map((device) =>
         encryptNotificationPreviewForDevice(device, {
           type: 'dm_message',
           conversationId: convo.id,

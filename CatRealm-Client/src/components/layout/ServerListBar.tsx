@@ -686,6 +686,7 @@ export function ServerListBar({ onNavigateToHomeTab }: ServerListBarProps) {
 
   return (
     <div
+      data-glass-pane
       className={`w-[72px] bg-bg-deepest flex flex-col items-center py-3 gap-2 shrink-0 overflow-y-auto overflow-x-hidden no-scrollbar transition-all duration-300 ease-out ${serverListOpen ? 'translate-x-0 md:translate-x-0' : '-translate-x-full md:translate-x-0'} fixed md:relative left-0 inset-y-0 z-30 md:z-auto`}
       onContextMenu={(e) => {
         if ((e.target as HTMLElement).closest('button, [data-folder]')) return;

@@ -12,6 +12,7 @@ export interface ServerInfo {
   mode: 'central_only' | 'mixed' | 'decentral_only';
   registrationOpen: boolean;
   localTotpAuth?: boolean;
+  accountClaimTotpAuth?: boolean;
   userCount: number;
   mentionAlias?: string;
   serverIcon?: string | null;
@@ -187,6 +188,7 @@ export interface MessageAttachment {
 
 export interface Message {
   id: string;
+  client_nonce?: string | null;
   channel_id: string;
   user_id: string;
   username: string;

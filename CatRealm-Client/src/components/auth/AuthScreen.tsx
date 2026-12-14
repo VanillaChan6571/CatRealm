@@ -11,18 +11,18 @@ type AccountType = 'local' | 'central';
 export function AuthScreen() {
   const { serverInfo, disconnect, clearError } = useAuthStore();
   const [tab, setTab] = useState<Tab>('login');
-  const [accountType, setAccountType] = useState<AccountType>('local');
+  const [accountType, setAccountType] = useState<AccountType | null>(null);
+  const [localChoice, setLocalChoice] = useState<'local' | 'central_fallback'>('local');
 
   if (!serverInfo) return null;
 
   const mode = serverInfo.mode;
-  const showAccountToggle = mode === 'mixed';
+  const showAccountToggle = mode === 'mixed' || mode === 'central_only';
 
   // Determine which account type is active
   const effectiveType: AccountType =
     mode === 'decentral_only' ? 'local' :
-    mode === 'central_only' ? 'central' :
-    accountType;
+    accountType ?? (mode === 'central_only' ? 'central' : 'local');
 
   const switchTab = (newTab: Tab) => {
     setTab(newTab);
@@ -51,19 +51,19 @@ export function AuthScreen() {
           {showAccountToggle && (
             <div className="flex rounded-md bg-bg-deepest p-1 gap-1">
               <button
-                onClick={() => { setAccountType('local'); clearError(); }}
+                onClick={() => { setAccountType('local'); setTab('login'); clearError(); }}
                 className={`flex-1 text-xs py-1.5 rounded transition-colors ${
-                  accountType === 'local'
+                  effectiveType === 'local'
                     ? 'bg-bg-hover text-text-primary'
                     : 'text-text-muted hover:text-text-secondary'
                 }`}
               >
-                Local Account
+                {mode === 'central_only' ? 'Local fallback' : 'Local Account'}
               </button>
               <button
-                onClick={() => { setAccountType('central'); clearError(); }}
+                onClick={() => { setAccountType('central'); setTab('login'); clearError(); }}
                 className={`flex-1 text-xs py-1.5 rounded transition-colors ${
-                  accountType === 'central'
+                  effectiveType === 'central'
                     ? 'bg-bg-hover text-text-primary'
                     : 'text-text-muted hover:text-text-secondary'
                 }`}
@@ -85,7 +85,7 @@ export function AuthScreen() {
             >
               Log In
             </button>
-            {(effectiveType === 'local' ? serverInfo.registrationOpen : true) && (
+            {(effectiveType === 'central' || (mode !== 'central_only' && serverInfo.registrationOpen)) && (
               <button
                 onClick={() => switchTab('register')}
                 className={`text-sm font-medium pb-1 transition-colors ${
@@ -100,9 +100,19 @@ export function AuthScreen() {
           </div>
 
           {/* Forms */}
-          {effectiveType === 'local' && tab === 'login' && <LocalLoginForm />}
-          {effectiveType === 'local' && tab === 'register' && <LocalRegisterForm />}
-          {effectiveType === 'central' && tab === 'login' && <CentralLoginForm />}
+          {effectiveType === 'local' && tab === 'login' && <LocalLoginForm
+            accountChoice={mode === 'central_only' ? 'central_fallback' : localChoice}
+            onAccountChoiceChange={mode === 'mixed' ? setLocalChoice : undefined}
+          />}
+          {effectiveType === 'local' && mode !== 'central_only' && tab === 'register' && <LocalRegisterForm />}
+          {effectiveType === 'central' && tab === 'login' && <CentralLoginForm
+            onUseRealmFallback={mode !== 'decentral_only' ? () => {
+              setAccountType('local');
+              setLocalChoice('central_fallback');
+              setTab('login');
+              clearError();
+            } : undefined}
+          />}
           {effectiveType === 'central' && tab === 'register' && (
             <CentralRegisterForm onRegistered={() => setTab('login')} />
           )}
@@ -111,7 +121,9 @@ export function AuthScreen() {
           {showAccountToggle && (
             <p className="text-xs text-text-muted text-center">
               {effectiveType === 'local'
-                ? 'Local accounts are specific to this server.'
+                ? mode === 'central_only' || localChoice === 'central_fallback'
+                  ? 'Use the local credential you enrolled in this Realm’s Account Claim settings.'
+                  : 'Local-only accounts are specific to this server.'
                 : 'CatRealm accounts work across all CatRealm servers.'}
             </p>
           )}

@@ -76,3 +76,33 @@ it('opens removal beside the selected device and hides it after successful revoc
   fireEvent.click(screen.getByRole('button', { name: 'security.showRemovedDevices' }));
   expect(screen.getByText('Old laptop')).toBeTruthy();
 });
+
+it('removes an orphaned trusted device from an untrusted session with 2FA', async () => {
+  mock.get.mockImplementation((path: string) => {
+    if (path === '/api/devices') return Promise.resolve({ data: { devices: [
+      device('old-device', 'Old phone'),
+      { ...device('current-device', 'New phone'), dmTrustState: 'untrusted' },
+    ] } });
+    if (path === '/api/security/webauthn/credentials') return Promise.resolve({ data: { credentials: [] } });
+    if (path === '/api/security/backup-codes/status') return Promise.resolve({ data: { generated: false } });
+    return Promise.reject(new Error(`Unexpected GET ${path}`));
+  });
+  mock.post.mockImplementation((path: string, body: { actorDeviceId?: string }) => {
+    if (path === '/api/devices/old-device/revoke' && body.actorDeviceId) {
+      return Promise.reject({ response: { data: { error: 'A trusted device is required to remove another device' } } });
+    }
+    return Promise.resolve({ data: { success: true } });
+  });
+
+  render(<AccountSecuritySection />);
+  const oldName = await screen.findByText('Old phone');
+  const oldCard = oldName.closest('.rounded') as HTMLElement;
+  fireEvent.click(within(oldCard).getByRole('button', { name: 'security.removeDevice' }));
+  fireEvent.change(within(oldCard).getByPlaceholderText('000000'), { target: { value: '123456' } });
+  fireEvent.click(within(oldCard).getByRole('button', { name: 'security.confirm' }));
+
+  await waitFor(() => expect(mock.post).toHaveBeenCalledWith('/api/devices/old-device/revoke', {
+    totpCode: '123456',
+  }));
+  await waitFor(() => expect(screen.queryByText('Old phone')).toBeNull());
+});

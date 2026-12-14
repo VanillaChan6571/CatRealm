@@ -26,6 +26,9 @@ type DMConversationHeaderProps = {
   onShowEncryptionInfo: () => void;
   onShowRetentionSettings: () => void;
   encryptionState?: 'pending' | 'synced' | 'locked';
+  encryptionSuite?: 'v2' | 'v3' | null;
+  encryptionError?: string | null;
+  deviceTrusted?: boolean;
   onAudioCall?: () => void;
   onSearch?: () => void;
   hideCallButtons?: boolean;
@@ -56,6 +59,9 @@ export function DMConversationHeader({
   onShowEncryptionInfo,
   onShowRetentionSettings,
   encryptionState,
+  encryptionSuite,
+  encryptionError,
+  deviceTrusted = true,
   onAudioCall,
   onSearch,
   hideCallButtons = false,
@@ -64,37 +70,46 @@ export function DMConversationHeader({
   remoteCallState = null,
   isOfficialSystem = false,
 }: DMConversationHeaderProps) {
+  const badgeEncryptionState = encryptionState === 'synced' && !deviceTrusted ? 'locked' : encryptionState;
   const remoteRingClass = remoteCallState?.deafened
     ? 'ring-4 ring-warning/70'
     : remoteCallState?.muted
       ? 'ring-4 ring-danger/70'
       : '';
 
-  const encryptionBadge = encryptionState === 'pending'
+  const encryptionBadge = encryptionError
+    ? {
+        Icon: ExclamationTriangleIcon,
+        className: 'text-red-400 border-red-500/40 bg-red-500/10 hover:bg-red-500/20 hover:text-red-300',
+        title: `Could not verify this DM’s encryption: ${encryptionError}`,
+      }
+    : badgeEncryptionState === 'pending'
     ? {
         Icon: LockOpenIcon,
         className: 'text-amber-400 border-amber-500/40 bg-amber-500/10 hover:bg-amber-500/20 hover:text-amber-300',
         title: 'End-to-end encryption is not active yet. New messages are paused until both participants have a set-up device.',
       }
-    : encryptionState === 'locked'
+    : badgeEncryptionState === 'locked'
       ? {
           Icon: ExclamationTriangleIcon,
           className: 'text-red-400 border-red-500/40 bg-red-500/10 hover:bg-red-500/20 hover:text-red-300',
           title: "This device can't read these messages yet. Check Account & Security or wait for key sync.",
         }
-      : encryptionState === 'synced' ? {
+      : badgeEncryptionState === 'synced' ? {
           Icon: LockClosedIcon,
           className: 'text-emerald-400 border-emerald-500/40 bg-emerald-500/10 hover:bg-emerald-500/20 hover:text-emerald-300',
-          title: 'DM text uses V2 end-to-end encryption. Older V1 messages were deleted during the migration.',
+          title: encryptionSuite === 'v3'
+            ? 'New DM messages use V3 hybrid end-to-end encryption. Earlier V2 messages remain readable with their historical key.'
+            : 'DM text uses V2 end-to-end encryption. Older V1 messages were deleted during the migration.',
         } : {
           Icon: LockClosedIcon,
           className: 'text-text-muted border-border bg-bg-elevated',
           title: 'Checking encryption status…',
         };
   const proofRequired = useDMKeyHealthStore((s) => s.proofRequired);
-  const showEncryptionWarning = encryptionState === 'pending' || encryptionState === 'locked' || proofRequired;
-  const warningColorClass = encryptionState === 'locked' ? 'text-red-400' : 'text-amber-400';
-  const warningTitle = encryptionState !== 'synced'
+  const showEncryptionWarning = badgeEncryptionState === 'pending' || badgeEncryptionState === 'locked' || proofRequired;
+  const warningColorClass = badgeEncryptionState === 'locked' ? 'text-red-400' : 'text-amber-400';
+  const warningTitle = badgeEncryptionState !== 'synced'
     ? encryptionBadge.title
     : 'This device holds encryption keys your other devices are waiting for, but needs a passkey / Windows Hello check before it may share them. Verify this device in Settings → Account & Security.';
 
@@ -231,7 +246,7 @@ export function DMConversationHeader({
           title={encryptionBadge.title}
         >
           <encryptionBadge.Icon className="w-5 h-5 shrink-0" />
-          <span className="hidden sm:inline">E2EE</span>
+          <span className="hidden sm:inline">{encryptionError ? 'E2EE error' : encryptionSuite === 'v3' ? 'E2EE - V3' : 'E2EE'}</span>
         </button>}
 
         {!isOfficialSystem && <button

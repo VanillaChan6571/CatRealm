@@ -2,6 +2,7 @@ import { apiErrorMessage } from '../../../lib/apiErrors';
 import { useEffect, useMemo, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { api, createApi } from '../../../lib/api';
+import { notifyExpressionsChanged } from '../../../lib/expressionEvents';
 import { useAuthStore } from '../../../stores/authStore';
 
 type ExpressionType = 'emotes' | 'anim-emotes' | 'stickers' | 'anim-stickers';
@@ -18,6 +19,7 @@ type Expression = {
   file_size: number;
   created_by: string;
   created_at: number;
+  aliases?: string[];
 };
 
 const TYPE_LABELS: Record<ExpressionType, string> = {
@@ -71,6 +73,9 @@ export function ExpressionsSection() {
   const [name, setName] = useState('');
   const [selectedType, setSelectedType] = useState<ExpressionType>('emotes');
   const [selectedUploads, setSelectedUploads] = useState<PendingUpload[]>([]);
+  const [editingId, setEditingId] = useState<string | null>(null);
+  const [editingName, setEditingName] = useState('');
+  const [renamingId, setRenamingId] = useState<string | null>(null);
   const [limits, setLimits] = useState<SettingsLimits>({
     maxEmotes: 100,
     maxAnimatedEmotes: 50,
@@ -199,6 +204,30 @@ export function ExpressionsSection() {
     }
   };
 
+  const handleRename = async (item: Expression) => {
+    const nextName = editingName.trim();
+    if (!nextName) {
+      setError(t('admin.expressionNameRequired'));
+      return;
+    }
+    if (nextName === item.name) {
+      setEditingId(null);
+      return;
+    }
+    try {
+      setRenamingId(item.id);
+      setError(null);
+      const updated = await api.patch(`/api/expressions/${item.id}`, { name: nextName }) as Expression;
+      setItems((prev) => prev.map((entry) => entry.id === item.id ? { ...entry, ...updated } : entry));
+      setEditingId(null);
+      if (serverUrl) notifyExpressionsChanged(serverUrl);
+    } catch (err) {
+      setError(apiErrorMessage(err, 'Failed to rename expression'));
+    } finally {
+      setRenamingId(null);
+    }
+  };
+
   if (loading) {
     return (
       <div className="flex items-center justify-center h-64">
@@ -314,14 +343,52 @@ export function ExpressionsSection() {
                         className="max-w-full max-h-full object-contain"
                       />
                     </div>
-                    <div className="text-xs text-gray-300 truncate mb-2" title={item.name}>{item.name}</div>
-                    <button
-                      type="button"
-                      onClick={() => void handleDelete(item.id)}
-                      className="w-full px-2 py-1 text-xs rounded bg-red-700/30 text-red-300 hover:bg-red-700/50"
-                    >
-                      {t('admin.deleteButton')}
-                    </button>
+                    {editingId === item.id ? (
+                      <form className="space-y-2" onSubmit={(event) => {
+                        event.preventDefault();
+                        void handleRename(item);
+                      }}>
+                        <input
+                          type="text"
+                          aria-label={`${t('admin.expressionNamePlaceholder')}: ${item.name}`}
+                          value={editingName}
+                          onChange={(event) => setEditingName(event.target.value)}
+                          onKeyDown={(event) => {
+                            if (event.key === 'Escape') setEditingId(null);
+                          }}
+                          maxLength={64}
+                          disabled={renamingId === item.id}
+                          className="w-full px-2 py-1 text-xs rounded bg-gray-950 border border-gray-700 text-gray-100 disabled:opacity-50"
+                        />
+                        <div className="grid grid-cols-2 gap-1">
+                          <button type="submit" disabled={renamingId === item.id}
+                            className="px-2 py-1 text-xs rounded bg-blue-600 text-white hover:bg-blue-700 disabled:opacity-50">
+                            {t(renamingId === item.id ? 'common.saving' : 'common.save')}
+                          </button>
+                          <button type="button" disabled={renamingId === item.id}
+                            onClick={() => setEditingId(null)}
+                            className="px-2 py-1 text-xs rounded bg-gray-700 text-gray-200 hover:bg-gray-600 disabled:opacity-50">
+                            {t('common.cancel')}
+                          </button>
+                        </div>
+                      </form>
+                    ) : (
+                      <>
+                        <div className="text-xs text-gray-300 truncate mb-2" title={item.name}>{item.name}</div>
+                        <div className="grid grid-cols-2 gap-1">
+                          <button type="button" disabled={renamingId !== null}
+                            onClick={() => { setError(null); setEditingId(item.id); setEditingName(item.name); }}
+                            className="px-2 py-1 text-xs rounded bg-blue-700/30 text-blue-300 hover:bg-blue-700/50 disabled:opacity-50">
+                            {t('admin.renameExpressionButton')}
+                          </button>
+                          <button type="button" disabled={renamingId !== null}
+                            onClick={() => void handleDelete(item.id)}
+                            className="px-2 py-1 text-xs rounded bg-red-700/30 text-red-300 hover:bg-red-700/50 disabled:opacity-50">
+                            {t('admin.deleteButton')}
+                          </button>
+                        </div>
+                      </>
+                    )}
                   </div>
                 ))}
               </div>

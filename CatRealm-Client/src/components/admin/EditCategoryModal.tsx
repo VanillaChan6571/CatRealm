@@ -11,6 +11,7 @@ import { MediaPolicySection, ThreadPolicySection } from './PolicySections';
 import { PERMISSIONS } from '../../utils/permissions';
 import type { Category, Role } from '../../types';
 import { WebhookManager } from './WebhookManager';
+import { CategoryColorPicker } from './CategoryColorPicker';
 
 interface PermissionOverwrite {
   id?: string;
@@ -151,12 +152,15 @@ export function EditCategoryModal() {
   const modalData = useUIStore((s) => s.modalData) as Category | null;
   const closeModal = useUIStore((s) => s.closeModal);
   const updateCategory = useChannelStore((s) => s.updateCategory);
+  const categories = useChannelStore((s) => s.categories);
   const fetchChannels = useChannelStore((s) => s.fetchChannels);
   const isOpen = activeModal === 'editCategory';
 
   const [section, setSection] = useState<Section>('basic');
   const [name, setName] = useState('');
   const [initialName, setInitialName] = useState('');
+  const [color, setColor] = useState<string | null>(null);
+  const [initialColor, setInitialColor] = useState<string | null>(null);
   const [permissionOverwrites, setPermissionOverwrites] = useState<PermissionOverwrite[]>([]);
   const [initialPermissionOverwrites, setInitialPermissionOverwrites] = useState<PermissionOverwrite[]>([]);
   const [roleTargets, setRoleTargets] = useState<RoleTarget[]>([]);
@@ -194,8 +198,10 @@ export function EditCategoryModal() {
   }, [permissionOverwrites, selectedTarget]);
 
   const hasUnsavedChanges = useMemo(() => {
-    return name.trim() !== initialName.trim() || !overwritesEqual(permissionOverwrites, initialPermissionOverwrites);
-  }, [initialName, initialPermissionOverwrites, name, permissionOverwrites]);
+    return name.trim() !== initialName.trim()
+      || color !== initialColor
+      || !overwritesEqual(permissionOverwrites, initialPermissionOverwrites);
+  }, [color, initialColor, initialName, initialPermissionOverwrites, name, permissionOverwrites]);
 
   const visibleRoleEntries = useMemo(() => {
     const keys = new Set<string>();
@@ -267,6 +273,8 @@ export function EditCategoryModal() {
       }));
       setName(modalData.name);
       setInitialName(modalData.name);
+      setColor(modalData.color ?? null);
+      setInitialColor(modalData.color ?? null);
       setPermissionOverwrites(nextOverwrites);
       setInitialPermissionOverwrites(nextOverwrites);
       setRoleTargets(nextRoles);
@@ -318,6 +326,7 @@ export function EditCategoryModal() {
 
   const resetDraft = () => {
     setName(initialName);
+    setColor(initialColor);
     setPermissionOverwrites(initialPermissionOverwrites.map((overwrite) => ({ ...overwrite })));
     setError('');
     setPermissionsError('');
@@ -367,7 +376,7 @@ export function EditCategoryModal() {
     setError('');
     setPermissionsError('');
     try {
-      await updateCategory(modalData.id, name.trim());
+      await updateCategory(modalData.id, name.trim(), color);
       await api.put(`/api/categories/${modalData.id}/permissions`, {
         overwrites: normalizeOverwrites(permissionOverwrites).map((overwrite) => ({
           targetType: overwrite.target_type,
@@ -380,6 +389,7 @@ export function EditCategoryModal() {
       });
       await fetchChannels();
       setInitialName(name.trim());
+      setInitialColor(color);
       setInitialPermissionOverwrites(permissionOverwrites.map((overwrite) => ({ ...overwrite })));
       closeModal();
     } catch {
@@ -487,9 +497,12 @@ export function EditCategoryModal() {
                 autoFocus
               />
 
-              <div className="rounded-xl border border-border bg-bg-input/40 px-4 py-3 text-sm text-text-muted">
-                <span className="font-medium text-text-primary">Current Draft:</span> {name.trim() || 'Untitled category'}
-              </div>
+              <CategoryColorPicker
+                value={color}
+                onChange={setColor}
+                autoIndex={Math.max(0, categories.findIndex((cat) => cat.id === modalData.id))}
+                previewName={name.trim() || 'Untitled category'}
+              />
             </div>
           )}
 

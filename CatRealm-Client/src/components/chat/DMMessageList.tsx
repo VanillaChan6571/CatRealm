@@ -59,6 +59,10 @@ type DMMessageListProps = {
   activeCallId?: string | null;
   onJoinCall?: () => void;
   onReport?: (msg: DMMessage) => void;
+  /** Local in-flight sends, rendered as gray "awaiting arrival" boxes after the list. */
+  pendingMessages?: { id: string; text: string; attachmentCount: number; status: 'awaiting' | 'unconfirmed' | 'failed'; error?: string }[];
+  onDismissPending?: (id: string) => void;
+  onRetryPending?: (id: string) => void;
 };
 
 export function DMMessageList({
@@ -97,6 +101,9 @@ export function DMMessageList({
   activeCallId,
   onJoinCall,
   onReport,
+  pendingMessages,
+  onDismissPending,
+  onRetryPending,
 }: DMMessageListProps) {
   const selfIds = new Set<string>(
     [user?.id, user?.serverUserId].filter((value): value is string => typeof value === 'string' && value.length > 0)
@@ -146,7 +153,7 @@ export function DMMessageList({
               />
             );
           }
-          const isE2EEUpgrade = msg.systemType === 'dm_e2ee_upgraded';
+          const isE2EEUpgrade = msg.systemType === 'dm_e2ee_upgraded' || msg.systemType === 'dm_e2ee_v3_upgraded';
           const isV1HistoryDeleted = msg.systemType === 'dm_v1_history_deleted';
           return (
             <SystemMessageRow
@@ -264,6 +271,66 @@ export function DMMessageList({
           />
         );
       })}
+
+      {pendingMessages?.map((pending) => (
+        <div
+          key={pending.id}
+          className={`mx-2 my-1 rounded-md border px-4 py-2 ${pending.status === 'failed'
+            ? 'border-danger/40 bg-danger/5'
+            : `border-border bg-bg-hover/60 ${pending.status === 'unconfirmed' ? 'opacity-60' : ''}`}`}
+          role="status"
+        >
+          <div className={`mb-1 flex items-center gap-2 text-xs font-medium ${pending.status === 'failed' ? 'text-danger' : 'text-text-muted'}`}>
+            {pending.status === 'awaiting' ? (
+              <span>Awaiting Upload Arrival…</span>
+            ) : pending.status === 'failed' ? (
+              <>
+                <span>Couldn't send{pending.error ? `: ${pending.error}` : '.'}</span>
+                {onRetryPending && (
+                  <button
+                    type="button"
+                    onClick={() => onRetryPending(pending.id)}
+                    className="underline underline-offset-2 hover:text-danger/80 transition-colors"
+                  >
+                    Retry
+                  </button>
+                )}
+                {onDismissPending && (
+                  <>
+                    <span className="text-text-muted">·</span>
+                    <button
+                      type="button"
+                      onClick={() => onDismissPending(pending.id)}
+                      className="text-text-muted hover:text-text-primary transition-colors"
+                    >
+                      Delete
+                    </button>
+                  </>
+                )}
+              </>
+            ) : (
+              <>
+                <span>Arrival unconfirmed — check this conversation before sending again.</span>
+                {onDismissPending && (
+                  <button
+                    type="button"
+                    onClick={() => onDismissPending(pending.id)}
+                    className="underline underline-offset-2 hover:text-text-primary transition-colors"
+                  >
+                    Dismiss
+                  </button>
+                )}
+              </>
+            )}
+          </div>
+          {pending.text && (
+            <div className="whitespace-pre-wrap break-words text-sm text-text-muted">{pending.text}</div>
+          )}
+          {pending.attachmentCount > 0 && (
+            <div className="text-xs text-text-muted">📎 {pending.attachmentCount} attachment{pending.attachmentCount === 1 ? '' : 's'}</div>
+          )}
+        </div>
+      ))}
 
       <AnimatePresence>
         {otherUserTyping && (

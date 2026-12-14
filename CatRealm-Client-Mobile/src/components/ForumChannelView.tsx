@@ -96,12 +96,12 @@ export function ForumChannelView({ channel, serverId, serverUrl, selfId, canCrea
 
   // Deletions from other clients drop the card; pull-to-refresh covers new posts.
   useEffect(() => {
-    const socket = getSocket();
+    const socket = serverUrl ? getSocket(serverUrl) : null;
     if (!socket) return;
     const onDeleted = (payload: { id: string }) => setPosts((prev) => prev.filter((p) => p.id !== payload.id));
     socket.on('forum:deleted', onDeleted);
     return () => { socket.off('forum:deleted', onDeleted); };
-  }, []);
+  }, [serverUrl]);
 
   const resolveUrl = useCallback((path?: string | null) => {
     if (!path) return undefined;

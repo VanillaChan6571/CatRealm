@@ -1,9 +1,12 @@
+import type { ProfileCardConfig } from '../lib/profileCards';
+import type { ProfileScreensConfig } from '../lib/profileScreens';
 export interface ServerInfo {
   name: string;
   description: string;
   mode: 'central_only' | 'mixed' | 'decentral_only';
   registrationOpen: boolean;
   localTotpAuth?: boolean;
+  accountClaimTotpAuth?: boolean;
   userCount: number;
   mentionAlias?: string;
   defaultRoleName?: string | null;
@@ -110,6 +113,10 @@ export interface SocialProfileConfig {
     banner?: string | null;
     verified?: boolean | null;
   }>;
+  /** Cat Lab three-screen profile card layout (order, hidden, owner text). */
+  cards?: ProfileCardConfig[];
+  /** Cat Lab three-screen profile colors and background images. */
+  screens?: ProfileScreensConfig;
 }
 
 export interface ProfileBadge {
@@ -150,6 +157,8 @@ export interface Channel {
   effective_permissions?: number;
   effective_permission_keys?: string[];
   forum_layout?: 'list' | 'gallery' | 'user_choice';
+  // Name colour set by staff: 'theme-1'..'theme-6' or '#rrggbb'; null = normal.
+  color?: string | null;
 }
 
 export interface TheaterQueueItem {
@@ -220,6 +229,8 @@ export interface Category {
   name: string;
   position: number;
   created_at: number;
+  // Header colour override: 'theme-1'..'theme-6' or '#rrggbb'; null = automatic.
+  color?: string | null;
 }
 
 export interface Webhook {
@@ -351,9 +362,11 @@ export interface Message {
   /**
    * Client-side send lifecycle for optimistic ("ghost") messages. Absent on
    * confirmed messages from the server. 'sending' renders ghosted/gray,
-   * 'failed' renders red with a retry affordance.
+   * 'unconfirmed' means no server answer arrived in time — the message may
+   * still land; a retry reuses the nonce so the realm can dedupe it.
+   * 'failed' means the server rejected it (or it never left), so a retry is safe.
    */
-  status?: 'sending' | 'failed';
+  status?: 'sending' | 'unconfirmed' | 'failed';
   /** Idempotency token used to reconcile an optimistic message with its server echo. */
   client_nonce?: string | null;
 }
@@ -745,6 +758,8 @@ export interface WorkChannelSettings {
   /** Shown at the top of the board; null = the channel's name. */
   title: string | null;
   background: BoardBackground | null;
+  /** Trackers only: issue states counted in the sidebar badge (default ['open']; empty hides it). */
+  badgeStates?: TrackerIssue['state'][];
 }
 
 export type BoardSettings = WorkChannelSettings;

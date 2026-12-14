@@ -106,9 +106,9 @@ export function createApi(serverUrl?: string, token?: string) {
 
 // Helper object for components that need a simple API interface
 export const api = {
-  get: async (url: string) => {
+  get: async (url: string, signal?: AbortSignal) => {
     const instance = createApi();
-    const response = await instance.get(url);
+    const response = await instance.get(url, { signal });
     return response.data;
   },
   post: async (url: string, data?: unknown) => {

@@ -4,7 +4,8 @@ import { createApi } from '../../lib/api';
 import { VOICE_BG_PRESETS, buildVoiceBackgroundCss } from '../../lib/voiceCallBackground';
 import type { VoiceBgPattern, VoiceBgScene } from '../../stores/settingsStore';
 import { apiErrorMessage, useWorkItemStore, workItemBasePath, type WorkKind } from '../../stores/workItemStore';
-import type { BoardBackground, WorkChannelSettings } from '../../types';
+import type { BoardBackground, TrackerIssue, WorkChannelSettings } from '../../types';
+import { TrackerCountBadge } from './TrackerCountBadge';
 import { Button } from '../ui/Button';
 import { Modal } from '../ui/Modal';
 import { WorkChannelBackdrop } from './WorkChannelBackdrop';
@@ -27,6 +28,12 @@ const SCENES: Array<{ value: VoiceBgScene | null; label: string }> = [
   { value: 'pixels', label: 'Pixels' },
 ];
 type Kind = 'none' | 'pattern' | 'image';
+const BADGE_STATE_OPTIONS: Array<{ value: TrackerIssue['state']; label: string }> = [
+  { value: 'open', label: 'Open' },
+  { value: 'in_progress', label: 'In progress' },
+  { value: 'blocked', label: 'Blocked' },
+  { value: 'closed', label: 'Closed' },
+];
 
 /**
  * A Tracker or Board channel's title and background. Managers only; the realm server enforces that.
@@ -54,6 +61,7 @@ export function WorkChannelSettingsModal({ kind: channelKind, channelId, channel
   const [stretchImage, setStretchImage] = useState(initial?.kind === 'image' ? initial.stretch ?? false : false);
   const [imageX, setImageX] = useState(initial?.kind === 'image' ? initial.positionX ?? defaultImageX : defaultImageX);
   const [imageY, setImageY] = useState(initial?.kind === 'image' ? initial.positionY ?? 50 : 50);
+  const [badgeStates, setBadgeStates] = useState<TrackerIssue['state'][]>(settings.badgeStates ?? ['open']);
   const [uploading, setUploading] = useState(false);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState('');
@@ -69,8 +77,9 @@ export function WorkChannelSettingsModal({ kind: channelKind, channelId, channel
       const form = new FormData();
       form.append('file', file);
       form.append('channelId', channelId);
-      form.append('purpose', `${channelKind}-background`);
-      const res = await createApi().post<{ url: string }>('/api/uploads/chat', form, {
+      const purpose = `${channelKind}-background`;
+      form.append('purpose', purpose);
+      const res = await createApi().post<{ url: string }>(`/api/uploads/chat?channelId=${encodeURIComponent(channelId)}&purpose=${encodeURIComponent(purpose)}`, form, {
         headers: { 'Content-Type': 'multipart/form-data' },
       });
       setImage(res.data.url);
@@ -89,6 +98,7 @@ export function WorkChannelSettingsModal({ kind: channelKind, channelId, channel
       const res = await createApi().patch<WorkChannelSettings>(`${workItemBasePath(channelKind, channelId)}/settings`, {
         title: syncTitle ? null : title.trim() || null,
         background,
+        ...(channelKind === 'tracker' ? { badgeStates } : {}),
       });
       if (channelKind === 'board') useWorkItemStore.getState().setBoardSettings(channelId, res.data);
       else useWorkItemStore.getState().setTrackerSettings(channelId, res.data);
@@ -292,6 +302,30 @@ export function WorkChannelSettingsModal({ kind: channelKind, channelId, channel
                 <div key={index} className="w-20 space-y-1 rounded bg-bg-elevated p-1.5">
                   {Array.from({ length: count }, (_, i) => <div key={i} className="h-3 rounded-sm bg-bg-chat" />)}
                 </div>
+              ))}
+            </div>
+          </div>
+        )}
+
+        {channelKind === 'tracker' && (
+          <div>
+            <span className="mb-1 flex items-center gap-2 text-xs font-semibold uppercase text-text-secondary">
+              Sidebar badge <TrackerCountBadge count={12} />
+            </span>
+            <p className="mb-2 text-xs text-text-muted">Count issues in these states beside the channel name. Clear all to hide the badge.</p>
+            <div className="flex flex-wrap gap-x-4 gap-y-2">
+              {BADGE_STATE_OPTIONS.map(({ value, label }) => (
+                <label key={value} className="flex cursor-pointer items-center gap-2 text-sm text-text-secondary">
+                  <input
+                    type="checkbox"
+                    checked={badgeStates.includes(value)}
+                    onChange={(event) => setBadgeStates((current) => event.target.checked
+                      ? BADGE_STATE_OPTIONS.map((option) => option.value).filter((state) => state === value || current.includes(state))
+                      : current.filter((state) => state !== value))}
+                    className="h-4 w-4 rounded border-border bg-bg-input text-accent focus:ring-0"
+                  />
+                  {label}
+                </label>
               ))}
             </div>
           </div>

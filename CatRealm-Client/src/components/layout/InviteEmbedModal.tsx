@@ -108,10 +108,9 @@ export function InviteEmbedModal() {
     try {
       setAccepting(true);
       setError(null);
-      const response = await axios.post(`${AUTH_BASE}/api/invites/${encodeURIComponent(inviteCode)}/accept`);
-      const resolvedServerUrl = String(response.data?.serverUrl || inviteData.serverUrl || '').trim();
+      const resolvedServerUrl = String(inviteData.serverUrl || '').trim();
       if (!resolvedServerUrl) {
-        throw new Error('Invite accepted, but no server URL was returned.');
+        throw new Error('Invite has no server URL.');
       }
 
       if (isCentral) {

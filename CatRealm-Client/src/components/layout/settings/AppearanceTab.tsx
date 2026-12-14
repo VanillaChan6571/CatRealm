@@ -1,9 +1,10 @@
 import type { RefObject } from 'react';
 import { useTranslation } from 'react-i18next';
-import type { MotionIntensity } from '../../../stores/settingsStore';
+import { useSettingsStore, type MotionIntensity } from '../../../stores/settingsStore';
 import { VoiceBackgroundSection } from './VoiceBackgroundSection';
 import { MyReactiveAvatarSection } from './MyReactiveAvatarSection';
 import { TheaterCaptionsSection } from './TheaterCaptionsSection';
+import { ThemeIcon } from '../../ui/ThemeIcon';
 
 const MOTION_OPTIONS: { id: MotionIntensity; label: string; desc: string }[] = [
   { id: 'snappy', label: 'Snappy', desc: 'Quick and crisp — minimal movement, fastest response.' },
@@ -83,6 +84,7 @@ export function AppearanceTab(props: AppearanceTabProps) {
               onChange={() => setTheme('dark-cat')}
               className="w-4 h-4"
             />
+            <ThemeIcon theme="dark-cat" />
             <div className="flex-1">
               <p className="text-sm font-medium text-text-primary">DarkCat</p>
               <p className="text-xs text-text-muted">{t('settingsContent.darkCatDesc')}</p>
@@ -97,6 +99,7 @@ export function AppearanceTab(props: AppearanceTabProps) {
               onChange={() => setTheme('angel-cat')}
               className="w-4 h-4"
             />
+            <ThemeIcon theme="angel-cat" />
             <div className="flex-1">
               <p className="text-sm font-medium text-text-primary">AngelCat</p>
               <p className="text-xs text-text-muted">{t('settingsContent.angelCatDesc')}</p>
@@ -111,9 +114,25 @@ export function AppearanceTab(props: AppearanceTabProps) {
               onChange={() => setTheme('midnight-cat')}
               className="w-4 h-4"
             />
+            <ThemeIcon theme="midnight-cat" />
             <div className="flex-1">
               <p className="text-sm font-medium text-text-primary">MidnightCat</p>
               <p className="text-xs text-text-muted">{t('settingsContent.midnightCatDesc')}</p>
+            </div>
+          </label>
+
+          <label className="flex items-center gap-3 p-3 rounded border border-border cursor-pointer hover:bg-bg-hover/50 transition-colors">
+            <input
+              type="radio"
+              name="theme"
+              checked={theme === 'apple-glass'}
+              onChange={() => setTheme('apple-glass')}
+              className="w-4 h-4"
+            />
+            <ThemeIcon theme="apple-glass" />
+            <div className="flex-1">
+              <p className="text-sm font-medium text-text-primary">GlassCat</p>
+              <p className="text-xs text-text-muted">{t('settingsContent.appleGlassDesc')}</p>
             </div>
           </label>
 
@@ -125,6 +144,7 @@ export function AppearanceTab(props: AppearanceTabProps) {
               onChange={() => setTheme('retro-discord')}
               className="w-4 h-4"
             />
+            <ThemeIcon theme="retro-discord" />
             <div className="flex-1">
               <p className="text-sm font-medium text-text-primary">RetroDiscord</p>
               <p className="text-xs text-text-muted">{t('settingsContent.retroDiscordDesc')}</p>
@@ -215,7 +235,7 @@ export function AppearanceTab(props: AppearanceTabProps) {
         <div className="flex items-center justify-between">
           <div>
             <p className="text-sm font-medium text-text-primary">Heavier animations</p>
-            <p className="text-xs text-text-muted">Extra ambient effects — starfield, glow shimmers, drifting particles.</p>
+            <p className="text-xs text-text-muted">Extra ambient effects and smoother animated role colors.</p>
           </div>
           <label className="inline-flex items-center cursor-pointer shrink-0">
             <input
@@ -240,6 +260,8 @@ export function AppearanceTab(props: AppearanceTabProps) {
           <span>May degrade performance on some hardware — lower frame rate and higher GPU/battery use.</span>
         </p>
       </div>
+
+      <HomeMewnaToggle />
 
       <div className="flex items-center justify-between bg-bg-hover/30 p-4 rounded-lg">
         <div>
@@ -338,6 +360,32 @@ export function AppearanceTab(props: AppearanceTabProps) {
       </div>
 
       <TheaterCaptionsSection />
+    </div>
+  );
+}
+
+// Mewna in the empty space beside Home pages (her winter outfits in December).
+function HomeMewnaToggle() {
+  const showHomeMewna = useSettingsStore((s) => s.showHomeMewna);
+  const setShowHomeMewna = useSettingsStore((s) => s.setShowHomeMewna);
+  return (
+    <div className="flex items-center justify-between bg-bg-hover/30 p-4 rounded-lg">
+      <div>
+        <p className="text-sm font-medium text-text-primary">Show Mewna on Home</p>
+        <p className="text-xs text-text-muted">She stands in the empty space beside your friends list on wide windows, and dresses for winter in December.</p>
+      </div>
+      <label className="inline-flex items-center cursor-pointer shrink-0">
+        <input
+          type="checkbox"
+          checked={showHomeMewna}
+          onChange={(e) => setShowHomeMewna(e.target.checked)}
+          className="sr-only"
+          aria-label="Show Mewna on Home"
+        />
+        <span className={`w-12 h-6 rounded-full transition-colors ${showHomeMewna ? 'bg-accent' : 'bg-bg-hover'} relative`}>
+          <span className={`absolute top-1 ${showHomeMewna ? 'left-7' : 'left-1'} w-4 h-4 rounded-full bg-white transition-all`} />
+        </span>
+      </label>
     </div>
   );
 }

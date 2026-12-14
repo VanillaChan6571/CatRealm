@@ -103,6 +103,11 @@ function debugSourceTags({ types: t }: { types: typeof BabelTypes }): PluginObj 
 }
 
 export default defineConfig(({ command }) => ({
+  // V3 initiation ships in every 1.9.9 client build, including stable desktop
+  // channels and web builds that do not set BUILD_CHANNEL.
+  define: {
+    __CATREALM_DM_V3_INITIATION_ENABLED__: 'true',
+  },
   // Use relative asset paths so packaged Electron builds load local hashed files.
   base: './',
   build: {

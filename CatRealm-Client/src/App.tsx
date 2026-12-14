@@ -26,6 +26,7 @@ import { useUIStore } from './stores/uiStore';
 import { subscribeDesktopLinkRequests } from './utils/externalLinks';
 import { persistRealtimeReconnectTarget } from './lib/realtimeReconnect';
 import { initDmPinSync, hydrateDmPinsFromCentral } from './lib/dmPinSync';
+import { initSidebarLayoutSync, hydrateSidebarLayoutFromCentral } from './lib/sidebarLayoutSync';
 import { setVoiceDebugLoggingEnabled } from './lib/voiceDebugConsole';
 import { getSocket } from './lib/socket';
 import { warmVoiceRegionPreference, getPreferredVoiceRegion } from './lib/voiceRegions';
@@ -40,6 +41,7 @@ import { useDeviceRegistration } from './hooks/useDeviceRegistration';
 import { useNicknameSync } from './hooks/useNicknameSync';
 import { DeviceApprovalPrompt } from './components/security/DeviceApprovalPrompt';
 import { DMVaultNotice } from './components/security/DMVaultNotice';
+import { customThemeCategoryColors } from './lib/categoryColors';
 
 const SOFT_RELOAD_SPLASH_BYPASS_KEY = 'catrealm.softReloadBypassSplash';
 const SOFT_RELOAD_OVERLAY_KEY = 'catrealm.softReloadOverlay';
@@ -98,7 +100,6 @@ function FullApp() {
   const showAvatarBackground = useSettingsStore((s) => s.showAvatarBackground);
   const heavyAnimationsEnabled = useSettingsStore((s) => s.heavyAnimationsEnabled);
   const updateChannel = useSettingsStore((s) => s.updateChannel);
-  const openOnStartup = useSettingsStore((s) => s.openOnStartup);
   const minimizeToTray = useSettingsStore((s) => s.minimizeToTray);
   const openLinksInApp = useSettingsStore((s) => s.openLinksInApp);
   const voiceDebugConsoleEnabled = useSettingsStore((s) => s.voiceDebugConsoleEnabled);
@@ -292,11 +293,12 @@ function FullApp() {
   };
 
   useEffect(() => {
-    const BUILT_INS = ['retro-discord', 'dark-cat', 'angel-cat', 'midnight-cat'];
+    const BUILT_INS = ['retro-discord', 'dark-cat', 'angel-cat', 'midnight-cat', 'apple-glass'];
     const KNOWN_VARS = [
       'bg-deepest', 'bg-sidebar', 'bg-chat', 'bg-hover', 'bg-input',
       'bg-elevated', 'text-primary', 'text-secondary', 'text-muted',
       'accent', 'accent-hover', 'border',
+      'category-1', 'category-2', 'category-3', 'category-4', 'category-5', 'category-6',
     ];
     if (BUILT_INS.includes(theme)) {
       KNOWN_VARS.forEach((k) => document.documentElement.style.removeProperty(`--color-${k}`));
@@ -305,7 +307,9 @@ function FullApp() {
       const custom = customThemes.find((t) => t.id === theme);
       document.documentElement.setAttribute('data-theme', 'custom');
       if (custom) {
-        Object.entries(custom.colors).forEach(([k, v]) =>
+        // Category colours the theme doesn't define fall back to a palette
+        // that's readable on its sidebar.
+        Object.entries({ ...custom.colors, ...customThemeCategoryColors(custom.colors) }).forEach(([k, v]) =>
           document.documentElement.style.setProperty(`--color-${k}`, v)
         );
       }
@@ -320,6 +324,10 @@ function FullApp() {
   useEffect(() => {
     if (typeof document === 'undefined') return;
     document.body.classList.toggle('heavy-fx', heavyAnimationsEnabled);
+    document.body.style.setProperty(
+      '--catrealm-rgb-flow-timing',
+      heavyAnimationsEnabled ? 'steps(48, end)' : 'steps(24, end)',
+    );
   }, [heavyAnimationsEnabled]);
 
   useEffect(() => {
@@ -375,9 +383,44 @@ function FullApp() {
   }, [voiceDebugConsoleEnabled]);
 
   useEffect(() => {
-    if (!window.electron?.setOpenOnStartup) return;
-    window.electron.setOpenOnStartup(openOnStartup).catch(() => {});
-  }, [openOnStartup]);
+    const desktop = window.electron;
+    if (!desktop?.getOpenOnStartup || !desktop.setOpenOnStartup) return;
+    let cancelled = false;
+    let readingNativeSetting = true;
+    let changedWhileReading = false;
+    let applyingNativeSetting = false;
+    let supported = true;
+    const writeNativeSetting = (enabled: boolean) => {
+      if (supported) desktop.setOpenOnStartup(enabled).catch(() => {});
+    };
+    const unsubscribe = useSettingsStore.subscribe((settings, previous) => {
+      if (settings.openOnStartup === previous.openOnStartup || applyingNativeSetting) return;
+      if (readingNativeSetting) changedWhileReading = true;
+      writeNativeSetting(settings.openOnStartup);
+    });
+    const finishNativeRead = (nativeSetting?: DesktopStartupSettingsResult) => {
+      if (cancelled) return;
+      if (nativeSetting && !nativeSetting.supported) supported = false;
+      if (nativeSetting?.supported && nativeSetting.ok !== false && !changedWhileReading) {
+        const settings = useSettingsStore.getState();
+        if (settings.openOnStartup !== nativeSetting.enabled) {
+          applyingNativeSetting = true;
+          settings.setOpenOnStartup(nativeSetting.enabled);
+          applyingNativeSetting = false;
+        }
+      }
+      readingNativeSetting = false;
+    };
+    desktop.getOpenOnStartup().then((nativeSetting) => {
+      finishNativeRead(nativeSetting);
+    }).catch(() => {
+      finishNativeRead();
+    });
+    return () => {
+      cancelled = true;
+      unsubscribe();
+    };
+  }, []);
 
   useEffect(() => {
     if (!window.electron?.setMinimizeToTray) return;
@@ -407,8 +450,10 @@ function FullApp() {
       loadPersistedServers();
       initDmPinSync();
       void hydrateDmPinsFromCentral();
+      initSidebarLayoutSync();
+      void hydrateSidebarLayoutFromCentral();
     }
-  }, [isAuthenticated, user?.accountType, loadPersistedServers]);
+  }, [isAuthenticated, user?.accountType, user?.id, loadPersistedServers]);
 
   return (
     <>

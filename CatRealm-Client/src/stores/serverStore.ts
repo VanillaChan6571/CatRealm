@@ -26,6 +26,8 @@ import { attachRealmSocketRecovery } from '../lib/realmSocketRecovery';
 import { getServerAvatarOverride } from '../lib/serverProfileAvatar';
 import { httpRealmGatewayApplies, httpRealmGatewayEnabled, resolveHttpRealm, savedRealmHttpOrigin, selectRealmsForPlatform } from '../lib/httpRealmGateway';
 import { shouldDeferPassiveLocalNetworkRequest } from '../lib/localNetworkAccess';
+import { syncRealmNsfwPrefsFromCentral } from '../lib/realmContentPrefs';
+import { useContentSocialStore } from './contentSocialStore';
 
 export interface ServerEntry {
   url: string;
@@ -414,6 +416,31 @@ async function authenticateCentralRealm(
   return authRes.data;
 }
 
+// Account claiming changes the Realm user ID. Re-authenticate through Central
+// and discard the previous Realm's cached view before using the new identity.
+export async function reconnectClaimedRealm(serverUrl: string): Promise<void> {
+  const initialAccountId = useAuthStore.getState().user?.id;
+  if (!initialAccountId || useAuthStore.getState().user?.accountType !== 'central'
+    || useServerStore.getState().activeServerUrl !== serverUrl) {
+    throw new Error('The Central account or active Realm changed.');
+  }
+  const result = await authenticateCentralRealm(serverUrl);
+  if (!result.user?.id || useAuthStore.getState().user?.id !== initialAccountId
+    || useServerStore.getState().activeServerUrl !== serverUrl) {
+    throw new Error('Could not confirm the claimed Realm identity.');
+  }
+  useAuthStore.getState().applyServerAuthRefresh({ serverUrl, token: result.token, user: result.user });
+  disconnectSocket(serverUrl);
+  const server = useServerStore.getState();
+  server.goHome();
+  useServerStore.setState((state) => {
+    const snapshots = { ...state.snapshots };
+    delete snapshots[serverUrl];
+    return { snapshots };
+  });
+  useServerStore.getState().switchServer(serverUrl);
+}
+
 async function refreshCentralServerTokens(servers: ServerEntry[]): Promise<ServerEntry[]> {
   return Promise.all(
     servers.map(async (entry) => {
@@ -470,6 +497,37 @@ export async function syncCentralProfileToServer(serverUrl: string, serverToken:
   }
 }
 
+async function syncCentralContentSocialPreferencesToServer(
+  serverUrl: string,
+  serverToken: string,
+  assertCurrentAccount: () => void,
+): Promise<void> {
+  let preferences;
+  try {
+    const response = await createAuthenticatedApi().get('/api/profile/content-social-preferences');
+    preferences = response.data;
+    if (!preferences || typeof preferences !== 'object' || Array.isArray(preferences)
+      || typeof preferences.allowNsfw !== 'boolean') {
+      throw new Error('Invalid Central content preferences');
+    }
+  } catch (error) {
+    const status = axios.isAxiosError(error) && error.response?.status ? ` (HTTP ${error.response.status})` : '';
+    throw new Error(`Could not load Content & Social settings from Central${status}. Please retry joining.`);
+  }
+  // A different account must not write its preferences using the old account's Realm token.
+  assertCurrentAccount();
+  try {
+    // The Realm replaces this record on PUT, so send the full Central record.
+    await axios.put(`${serverUrl}/api/profile/content-social-preferences`, preferences, {
+      headers: { Authorization: `Bearer ${serverToken}` },
+    });
+  } catch (error) {
+    const status = axios.isAxiosError(error) && error.response?.status ? ` (HTTP ${error.response.status})` : '';
+    throw new Error(`Could not save Content & Social settings to this Realm${status}. Please retry joining.`);
+  }
+  assertCurrentAccount();
+}
+
 export async function syncCentralProfileToJoinedServers(): Promise<void> {
   const servers = useServerStore.getState().servers;
   await Promise.allSettled(servers.map((server) => syncCentralProfileToServer(server.url, server.token)));
@@ -500,6 +558,22 @@ export const useServerStore = create<ServerState>((set, get) => ({
   serverFolders: [],
 
   addServer: async (url: string, options = {}) => {
+    const startingAuth = useAuthStore.getState();
+    const startingUserId = startingAuth.user?.accountType === 'central' ? startingAuth.user.id : null;
+    const startingToken = startingAuth.token;
+    const startingSyncKey = startingAuth.syncKey;
+    const startingSessionId = typeof startingToken === 'string' ? decodeToken(startingToken)?.sid : null;
+    const assertCurrentAccount = () => {
+      const currentAuth = useAuthStore.getState();
+      const currentSessionId = typeof currentAuth.token === 'string' ? decodeToken(currentAuth.token)?.sid : null;
+      if (!startingUserId || !startingToken || currentAuth.user?.accountType !== 'central'
+        || currentAuth.user.id !== startingUserId || currentAuth.syncKey !== startingSyncKey
+        || !currentAuth.token || (startingSessionId && currentSessionId
+          ? startingSessionId !== currentSessionId : startingToken !== currentAuth.token)) {
+        throw new Error('Central account changed while joining this server. Please retry joining.');
+      }
+    };
+    assertCurrentAccount();
     const requestedUrl = url.replace(/\/+$/, '');
     const requestedWasHttp = /^http:\/\//i.test(requestedUrl);
     let serverUrl = requestedUrl;
@@ -516,6 +590,7 @@ export const useServerStore = create<ServerState>((set, get) => ({
         serverUrl = serverUrl.replace(/^http:\/\//i, 'https://');
       }
     }
+    assertCurrentAccount();
 
     // Check if already added
     if (get().servers.some((s) => s.url === serverUrl)) {
@@ -527,6 +602,7 @@ export const useServerStore = create<ServerState>((set, get) => ({
     let info: ServerInfo;
     try {
       const infoRes = await axios.get(`${serverUrl}/api/server`);
+      assertCurrentAccount();
       info = infoRes.data;
     } catch (err) {
       if (axios.isAxiosError(err) && !err.response) {
@@ -548,7 +624,11 @@ export const useServerStore = create<ServerState>((set, get) => ({
     let serverToken: string;
     try {
       const authResult = await authenticateCentralRealm(serverUrl, options.inviteCode);
+      assertCurrentAccount();
       serverToken = authResult.token;
+      // Realm channel lists use Realm-side preferences. Sync before the first
+      // socket connection or channel fetch so NSFW visibility matches Central.
+      await syncCentralContentSocialPreferencesToServer(serverUrl, serverToken, assertCurrentAccount);
       useAuthStore.getState().applyServerAuthRefresh({
         serverUrl,
         token: serverToken,
@@ -595,16 +675,16 @@ export const useServerStore = create<ServerState>((set, get) => ({
       realmTrust: { state: 'unverified' },
     };
 
-    explicitServerRemovals.delete(serverUrl);
+    assertCurrentAccount();
 
+    explicitServerRemovals.delete(serverUrl);
     set((s) => ({
       servers: [...s.servers, entry],
       serverStatus: { ...s.serverStatus, [serverUrl]: 'reconnecting' },
       serverLayout: [...s.serverLayout, { type: 'server', url: serverUrl }],
     }));
-
-    // Sync central avatar/banner to server (best-effort)
-    await syncCentralProfileToServer(serverUrl, serverToken);
+    // Avatar and banner sync does not affect channel visibility, so do not hold up joining.
+    void syncCentralProfileToServer(serverUrl, serverToken).catch(() => {});
     void get().verifyRealmTrust(serverUrl);
 
     get().persistServers();
@@ -855,6 +935,15 @@ export const useServerStore = create<ServerState>((set, get) => ({
 
       // Best-effort sync central avatar/banner on switch
       void syncCentralProfileToServer(url, entry.token);
+      // A Realm joined earlier or from another device can hold an old NSFW
+      // setting and hide channels the user allowed; copy Central's values.
+      void syncRealmNsfwPrefsFromCentral(url, entry.token).then(() => {
+        if (get().activeServerUrl !== url) return;
+        // A snapshot can still contain a filtered list even when the Realm's
+        // preference row already matches Central.
+        void useChannelStore.getState().fetchChannels();
+        void useContentSocialStore.getState().loadPrefs();
+      });
       // Only connect if not already connected
       const existingSocket = getSocket(url);
       const socket = existingSocket?.connected ? existingSocket : connectSocket(url, entry.token);

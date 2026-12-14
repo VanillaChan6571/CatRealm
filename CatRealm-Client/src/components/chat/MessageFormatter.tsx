@@ -50,6 +50,7 @@ import {
 import { MentionText } from './mentions';
 import { isKlipyMediaUrl } from './KlipyFavoriteButton';
 import { isAllowedExternalUrl, openProtectedExternalUrl } from '../../utils/externalLinks';
+import { attachmentThumbnailUrl } from '../../lib/attachmentThumbnail';
 
 /**
  * Format message text with Discord-style markdown.
@@ -158,7 +159,7 @@ function personalTokenOwnerId(
 }
 
 function resolveAttachmentDisplayUrl(att: InlineAttachment, serverUrl: string | null | undefined, useThumbnail: boolean): string {
-  const sourceUrl = useThumbnail ? (att.thumbnailUrl ?? att.thumbnail_url ?? att.url) : att.url;
+  const sourceUrl = attachmentThumbnailUrl(att, useThumbnail) ?? att.url;
   return sourceUrl.startsWith('http') ? sourceUrl : `${serverUrl ?? ''}${sourceUrl}`;
 }
 

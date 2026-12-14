@@ -12,6 +12,7 @@ import { useSettingsStore } from '../../stores/settingsStore';
 import { useCustomThemeStore } from '../../stores/customThemeStore';
 import { usePresenceStore } from '../../stores/presenceStore';
 import { syncCentralProfileToJoinedServers, syncCentralProfileToServer, useServerStore } from '../../stores/serverStore';
+import { forgetRealmContentPrefsSync, waitForRealmNsfwSync } from '../../lib/realmContentPrefs';
 import { getServerAvatarOverride } from '../../lib/serverProfileAvatar';
 import { shouldDeferPassiveLocalNetworkRequest } from '../../lib/localNetworkAccess';
 import { useContentSocialStore } from '../../stores/contentSocialStore';
@@ -391,6 +392,7 @@ export function ProfileSettingsModal() {
   const [frServerMembers, setFrServerMembers] = useState(true);
   const [customAllowedDomains, setCustomAllowedDomains] = useState<string[]>([]);
   const [contentSocialLoaded, setContentSocialLoaded] = useState(false);
+  const [contentSocialError, setContentSocialError] = useState<string | null>(null);
   const [devPanelVisible, setDevPanelVisible] = useState(false);
   const [consoleCommand, setConsoleCommand] = useState('db-status');
   const [consoleRunning, setConsoleRunning] = useState(false);
@@ -455,6 +457,7 @@ export function ProfileSettingsModal() {
     const hasInitialTab = !!modalData && typeof modalData === 'object' && 'initialTab' in modalData;
     setMobilePane(hasInitialTab ? 'content' : 'nav');
     setContentSocialLoaded(false);
+    setContentSocialError(null);
     devUnlockCountRef.current = 0;
     setDevPanelVisible(false);
   }, [activeModal, modalData]);
@@ -659,6 +662,13 @@ export function ProfileSettingsModal() {
 
   const saveContentSocialPreferences = async (overrides: Partial<ContentSocialPrefsPayload> = {}) => {
     if (!isCentral && !connectedToServer) return;
+    const accountAtStart = useAuthStore.getState();
+    const stillSameAccount = () => {
+      const current = useAuthStore.getState();
+      return current.user?.id === accountAtStart.user?.id && current.syncKey === accountAtStart.syncKey
+        && current.serverUrl === accountAtStart.serverUrl;
+    };
+    setContentSocialError(null);
     try {
       const payload = {
         allowNsfw,
@@ -683,11 +693,19 @@ export function ProfileSettingsModal() {
           setCustomAllowedDomains(savedPrefs.customAllowedDomains);
         }
         setContentSocialPrefs(savedPrefs);
+        // Other Realms pick up the new values the next time they are opened.
+        forgetRealmContentPrefsSync(savedPrefs);
         // Mirror to the active server when connected so NSFW channel visibility updates there too.
-        if (connectedToServer) {
-          createApi().put('/api/profile/content-social-preferences', payload).catch((err) => {
+        if (connectedToServer && serverUrl) {
+          try {
+            await waitForRealmNsfwSync(serverUrl);
+            if (!stillSameAccount()) return;
+            await createApi().put('/api/profile/content-social-preferences', payload);
+          } catch (err) {
             console.warn('Failed to mirror content & social preferences to active server:', err);
-          });
+            setContentSocialError('Saved to Central, but this server did not update. Retry sync to refresh channel visibility.');
+            return;
+          }
         }
       } else {
         const serverRes = await createApi().put('/api/profile/content-social-preferences', payload);
@@ -706,6 +724,7 @@ export function ProfileSettingsModal() {
       }
     } catch (err) {
       console.error('Failed to save content & social preferences:', err);
+      setContentSocialError('Could not save Content & Social settings. Please retry.');
     }
   };
 
@@ -2099,29 +2118,39 @@ If you encounter issues or have questions:
               />
             )}
             {activeTab === 'content-social' && (
-              <ContentSocialTab
-                allowNsfw={allowNsfw}
-                setAllowNsfw={setAllowNsfw}
-                nsfwLewds={nsfwLewds}
-                setNsfwLewds={setNsfwLewds}
-                nsfwBlood={nsfwBlood}
-                setNsfwBlood={setNsfwBlood}
-                nsfwGore={nsfwGore}
-                setNsfwGore={setNsfwGore}
-                dmFilter={dmFilter}
-                setDmFilter={setDmFilter}
-                allowDms={allowDms}
-                setAllowDms={setAllowDms}
-                frEveryone={frEveryone}
-                setFrEveryone={setFrEveryone}
-                frFriendOfFriends={frFriendOfFriends}
-                setFrFriendOfFriends={setFrFriendOfFriends}
-                frServerMembers={frServerMembers}
-                setFrServerMembers={setFrServerMembers}
-                customAllowedDomains={customAllowedDomains}
-                setCustomAllowedDomains={setCustomAllowedDomains}
-                saveContentSocialPreferences={saveContentSocialPreferences}
-              />
+              <div className="space-y-4">
+                {contentSocialError && (
+                  <div role="alert" className="rounded-lg border border-red-500/40 bg-red-500/10 p-3 text-sm text-red-200">
+                    <p>{contentSocialError}</p>
+                    <button type="button" onClick={() => void saveContentSocialPreferences()} className="mt-2 font-semibold underline">
+                      Retry
+                    </button>
+                  </div>
+                )}
+                <ContentSocialTab
+                  allowNsfw={allowNsfw}
+                  setAllowNsfw={setAllowNsfw}
+                  nsfwLewds={nsfwLewds}
+                  setNsfwLewds={setNsfwLewds}
+                  nsfwBlood={nsfwBlood}
+                  setNsfwBlood={setNsfwBlood}
+                  nsfwGore={nsfwGore}
+                  setNsfwGore={setNsfwGore}
+                  dmFilter={dmFilter}
+                  setDmFilter={setDmFilter}
+                  allowDms={allowDms}
+                  setAllowDms={setAllowDms}
+                  frEveryone={frEveryone}
+                  setFrEveryone={setFrEveryone}
+                  frFriendOfFriends={frFriendOfFriends}
+                  setFrFriendOfFriends={setFrFriendOfFriends}
+                  frServerMembers={frServerMembers}
+                  setFrServerMembers={setFrServerMembers}
+                  customAllowedDomains={customAllowedDomains}
+                  setCustomAllowedDomains={setCustomAllowedDomains}
+                  saveContentSocialPreferences={saveContentSocialPreferences}
+                />
+              </div>
             )}
             {activeTab === 'cat-lab' && (
               <CatLabTab

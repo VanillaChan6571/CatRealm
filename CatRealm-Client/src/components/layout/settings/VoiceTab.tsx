@@ -12,6 +12,7 @@ import { useUIStore } from '../../../stores/uiStore';
 import { useTranslation } from 'react-i18next';
 import { ScreenshareSettingsPanel } from '../ScreenshareSettingsPanel';
 import { VoiceRegionSection } from './VoiceRegionSection';
+import { createRnnoiseNode } from '../../../lib/audioProcessing';
 
 type VoiceTabProps = {
   nativeVoiceBackend: boolean;
@@ -157,7 +158,17 @@ export function VoiceTab(props: VoiceTabProps) {
         ctx = new AudioContext({ sampleRate: 48000 });
         const analyser = ctx.createAnalyser();
         analyser.fftSize = 1024;
-        ctx.createMediaStreamSource(stream).connect(analyser);
+        // Measure what the gate will see: with RNNoise on, the
+        // gate sits after it, so the meter runs through it too.
+        const source = ctx.createMediaStreamSource(stream);
+        if (rnnoiseEnabled) {
+          const rnNode = await createRnnoiseNode(ctx).catch(() => null);
+          if (destroyed) return;
+          if (rnNode) source.connect(rnNode).connect(analyser);
+          else source.connect(analyser);
+        } else {
+          source.connect(analyser);
+        }
 
         const buf = new Float32Array(analyser.fftSize);
         meterActiveRef.current = true;
@@ -186,7 +197,7 @@ export function VoiceTab(props: VoiceTabProps) {
       stream?.getTracks().forEach((t) => t.stop());
       setMeterDb(-60);
     };
-  }, [nativeVoiceBackend, noiseGateEnabled, voiceInputDeviceId]);
+  }, [nativeVoiceBackend, noiseGateEnabled, rnnoiseEnabled, voiceInputDeviceId]);
 
   const adjustedEntries = Object.entries(adjustedUserVolumes)
     .sort((a, b) => {

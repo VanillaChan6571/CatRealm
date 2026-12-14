@@ -43,6 +43,8 @@ export function AddAccountSheet({ visible, onClose, onSuccess }: AddAccountSheet
   const [serverUrl, setServerUrl] = useState('');
   const [password, setPassword] = useState('');
   const [localMethod, setLocalMethod] = useState<'password' | 'totp'>('password');
+  const [localAccountChoice, setLocalAccountChoice] = useState<'local' | 'central_fallback'>('local');
+  const [targetServerMode, setTargetServerMode] = useState<'central_only' | 'mixed' | 'decentral_only' | null>(null);
   const [targetSupportsTotp, setTargetSupportsTotp] = useState(false);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -65,20 +67,29 @@ export function AddAccountSheet({ visible, onClose, onSuccess }: AddAccountSheet
 
   useEffect(() => {
     setTargetSupportsTotp(false);
+    setTargetServerMode(null);
     setLocalMethod('password');
     if (!visible || tab !== 'local') return;
     const target = serverUrl.trim().replace(/\/+$/, '');
-    if (!/^https:\/\/[^/]+$/i.test(target)) return;
+    if (!/^https?:\/\/[^/]+$/i.test(target)) return;
     let active = true;
     const timer = setTimeout(() => {
       void axios.get(`${target}/api/server`, { timeout: 5000 })
-        .then((response) => { if (active) setTargetSupportsTotp(response.data?.localTotpAuth === true); })
+        .then((response) => {
+          if (!active) return;
+          const mode = response.data?.mode;
+          if (mode === 'central_only' || mode === 'mixed' || mode === 'decentral_only') setTargetServerMode(mode);
+          setTargetSupportsTotp(target.startsWith('https://')
+            && (response.data?.localTotpAuth === true || response.data?.accountClaimTotpAuth === true));
+        })
         .catch(() => {});
     }, 500);
     return () => { active = false; clearTimeout(timer); };
   }, [visible, tab, serverUrl]);
 
   const atLimit = accounts.length >= 5;
+  const effectiveLocalAccountChoice = targetServerMode === 'central_only' ? 'central_fallback'
+    : targetServerMode === 'decentral_only' ? 'local' : localAccountChoice;
 
   const reset = () => {
     setUsername('');
@@ -86,6 +97,8 @@ export function AddAccountSheet({ visible, onClose, onSuccess }: AddAccountSheet
     setServerUrl('');
     setPassword('');
     setLocalMethod('password');
+    setLocalAccountChoice('local');
+    setTargetServerMode(null);
     setError(null);
     setLoading(false);
     setTab('central');
@@ -105,7 +118,7 @@ export function AddAccountSheet({ visible, onClose, onSuccess }: AddAccountSheet
     if (tab === 'central') {
       err = await addCentralAccount(username.trim(), totpCode.trim());
     } else {
-      err = await addLocalAccount(serverUrl.trim(), username.trim(), password, localMethod);
+      err = await addLocalAccount(serverUrl.trim(), username.trim(), password, localMethod, effectiveLocalAccountChoice);
     }
 
     setLoading(false);
@@ -209,7 +222,7 @@ export function AddAccountSheet({ visible, onClose, onSuccess }: AddAccountSheet
                   <>
                     <TextInput
                       value={serverUrl}
-                      onChangeText={setServerUrl}
+                      onChangeText={(value) => { setServerUrl(value); setTargetServerMode(null); setTargetSupportsTotp(false); }}
                       placeholder={t('addAccount.serverUrlPlaceholder')}
                       placeholderTextColor={theme.colors.text3}
                       autoCapitalize="none"
@@ -217,6 +230,19 @@ export function AddAccountSheet({ visible, onClose, onSuccess }: AddAccountSheet
                       keyboardType="url"
                       style={[styles.input, { color: theme.colors.text, borderColor: theme.colors.lineSoft }]}
                     />
+                    {targetServerMode === 'mixed' ? <View style={{ flexDirection: 'row', gap: 16 }}>
+                      <Pressable accessibilityRole="button" accessibilityState={{ selected: effectiveLocalAccountChoice === 'local' }}
+                        onPress={() => { setLocalAccountChoice('local'); setPassword(''); setError(null); }}>
+                        <Text variant="bodySmall" color={effectiveLocalAccountChoice === 'local' ? theme.colors.accent : theme.colors.text3}>Local account</Text>
+                      </Pressable>
+                      <Pressable accessibilityRole="button" accessibilityState={{ selected: effectiveLocalAccountChoice === 'central_fallback' }}
+                        onPress={() => { setLocalAccountChoice('central_fallback'); setPassword(''); setError(null); }}>
+                        <Text variant="bodySmall" color={effectiveLocalAccountChoice === 'central_fallback' ? theme.colors.accent : theme.colors.text3}>Central fallback</Text>
+                      </Pressable>
+                    </View> : null}
+                    {effectiveLocalAccountChoice === 'central_fallback' ? <Text variant="bodySmall" color={theme.colors.text2}>
+                      Use the Realm-local credential enrolled on your Central-linked account.
+                    </Text> : null}
                     <TextInput
                       value={username}
                       onChangeText={setUsername}

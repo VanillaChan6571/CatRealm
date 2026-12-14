@@ -17,13 +17,16 @@ export interface CentralNotificationSummary {
   unreadDMs: number;
   unreadMentions: number;
   dmByConversation: Record<string, number>;
+  /** Unread group_message entries by group chat; missing on older Central builds. */
+  groupByChat?: Record<string, number>;
+  unreadGroups?: number;
   mentionsByRealm: Record<string, number>;
   mentionsByChannel: Record<string, number>;
 }
 
 export interface CentralNotification {
   id: string;
-  type: 'dm_message' | 'friend_request' | 'server_mention' | string;
+  type: 'dm_message' | 'group_message' | 'friend_request' | 'server_mention' | string;
   sourceKind: string;
   sourceId: string;
   subsourceId: string | null;
@@ -122,6 +125,8 @@ export const useNotificationStore = create<NotificationState>((set, get) => ({
     for (const item of get().items) {
       if (item.type === 'dm_message' && !summary.dmByConversation[item.sourceId]) {
         dismissDesktopNotifications('dm', item.sourceId);
+      } else if (item.type === 'group_message' && summary.groupByChat && !summary.groupByChat[item.sourceId]) {
+        dismissDesktopNotifications('group', item.sourceId);
       } else if (item.type === 'server_mention' && item.subsourceId
         && !summary.mentionsByChannel[`${item.sourceId}:${item.subsourceId}`]) {
         dismissDesktopNotifications('server', item.sourceId, item.subsourceId);
@@ -131,9 +136,10 @@ export const useNotificationStore = create<NotificationState>((set, get) => ({
       summary,
       items: state.items.map((item) => {
         const dmRead = item.type === 'dm_message' && !summary.dmByConversation[item.sourceId];
+        const groupRead = item.type === 'group_message' && !!summary.groupByChat && !summary.groupByChat[item.sourceId];
         const mentionRead = item.type === 'server_mention'
           && !summary.mentionsByChannel[`${item.sourceId}:${item.subsourceId}`];
-        return (dmRead || mentionRead) && !item.readAt ? { ...item, readAt: now } : item;
+        return (dmRead || groupRead || mentionRead) && !item.readAt ? { ...item, readAt: now } : item;
       }),
     }));
     useDMStore.getState().applyUnreadSummary(summary.dmByConversation);

@@ -118,11 +118,18 @@ interface VoiceState {
   lastEvent: string | null;
   lastEventAt: number | null;
   speakingByUser: Record<string, boolean>;
+  // The user whose speaking state the local mic analyzer owns (you, while it
+  // runs). Active-speaker events from LiveKit or native voice leave them alone:
+  // those use a fixed server-side loudness threshold, not your sensitivity.
+  localSpeakingUserId: string | null;
   screenStream: MediaStream | null;
   isSharing: boolean;
   lastShareOpts: VoiceShareOptions | null;
   setLastEvent: (event: string) => void;
   setSpeaking: (userId: string, speaking: boolean) => void;
+  setLocalSpeakingUserId: (userId: string | null) => void;
+  // Apply an active-speaker list from LiveKit or native voice.
+  applyActiveSpeakers: (speakingIds: ReadonlySet<string>) => void;
   setPeerVolume: (userId: string, volumePct: number) => void;
   clearPeerVolumes: () => void;
   loadCentralPeerVolumes: () => Promise<void>;
@@ -471,6 +478,7 @@ export const useVoiceStore = create<VoiceState>((set, get) => ({
   lastEvent: null,
   lastEventAt: null,
   speakingByUser: {},
+  localSpeakingUserId: null,
   screenStream: null,
   isSharing: false,
   lastShareOpts: null,
@@ -490,12 +498,23 @@ export const useVoiceStore = create<VoiceState>((set, get) => ({
     });
   },
   setSpeaking: (userId, speaking) => {
+    if ((get().speakingByUser[userId] ?? false) === speaking) return;
     set((s) => ({
       speakingByUser: {
         ...s.speakingByUser,
         [userId]: speaking,
       },
     }));
+  },
+  setLocalSpeakingUserId: (userId) => {
+    if (get().localSpeakingUserId !== userId) set({ localSpeakingUserId: userId });
+  },
+  applyActiveSpeakers: (speakingIds) => {
+    const { users, localSpeakingUserId, setSpeaking } = get();
+    Object.keys(users).forEach((userId) => {
+      if (userId === localSpeakingUserId) return;
+      setSpeaking(userId, speakingIds.has(userId));
+    });
   },
   setPeerVolume: (userId, volumePct) => {
     const next = Math.max(0, Math.min(300, Math.round(volumePct)));

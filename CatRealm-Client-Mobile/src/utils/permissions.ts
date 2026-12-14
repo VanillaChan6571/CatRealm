@@ -13,9 +13,18 @@ export const PERMISSIONS = {
   MANAGE_MESSAGES: bit(19),
   PIN_MESSAGES: bit(20),
   MANAGE_POSTS: bit(32),
+  KICK_MEMBER: bit(29),
+  MANAGE_CUSTOM_EMOTES: bit(34),
+  MANAGE_CUSTOM_STICKERS: bit(35),
+  VIEW_AUDIT_LOG: bit(36),
+  BAN_MEMBER: bit(37),
+  MANAGE_WEBHOOKS: bit(39),
+  MANAGE_ROLES: bit(41),
+  CREATE_INVITE: bit(42),
   ADMINISTRATOR: bit(43),
   USE_EXTERNAL_EMOTES: bit(44),
   USE_EXTERNAL_STICKERS: bit(45),
+  MANAGE_BOTS: bit(48),
 } as const;
 
 function toPermissionBits(value: number | undefined): bigint {

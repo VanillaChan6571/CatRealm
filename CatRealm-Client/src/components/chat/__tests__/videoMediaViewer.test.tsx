@@ -3,6 +3,7 @@ import { act, cleanup, fireEvent, render, screen } from '@testing-library/react'
 import { buildImmediateEmbed } from '../EmbedRenderers';
 import { MediaViewerModal } from '../MediaViewerModal';
 import { useUIStore } from '../../../stores/uiStore';
+import { useAuthStore } from '../../../stores/authStore';
 
 beforeEach(() => {
   // jsdom doesn't implement media playback.
@@ -76,5 +77,33 @@ describe('MediaViewerModal with videos', () => {
 
     fireEvent.keyDown(window, { key: 'Escape' });
     expect(useUIStore.getState().activeModal).toBeNull();
+  });
+
+  it('keeps decrypted DM media in-app and revokes its URL when the session ends', () => {
+    const previous = { user: useAuthStore.getState().user, token: useAuthStore.getState().token };
+    const previousRevoke = URL.revokeObjectURL;
+    const revoke = vi.fn();
+    URL.revokeObjectURL = revoke;
+    try {
+      act(() => useAuthStore.setState({ user: { id: 'account-1', username: 'test', accountType: 'central', permissions: 0 }, token: 'session-1' }));
+      act(() => useUIStore.getState().openModal('mediaViewer', {
+        url: 'blob:encrypted-preview', type: 'video/webm', name: 'clip.webm',
+        privateEncryptedMedia: { objectUrl: 'blob:encrypted-preview', ownerId: 'account-1', ownerToken: 'session-1' },
+      }));
+      const { container } = render(<MediaViewerModal />);
+      expect(container.querySelector('.flex-1 video')?.getAttribute('src')).toBe('blob:encrypted-preview');
+      expect(screen.queryByTitle('Forward')).toBeNull();
+      expect(screen.queryByTitle('Open in browser')).toBeNull();
+      expect(screen.getByTitle('Download')).toBeTruthy();
+      fireEvent.click(screen.getByTitle('More options'));
+      expect(screen.queryByText('Copy Link')).toBeNull();
+
+      act(() => useAuthStore.setState({ user: null, token: null }));
+      expect(useUIStore.getState().activeModal).toBeNull();
+      expect(revoke).toHaveBeenCalledWith('blob:encrypted-preview');
+    } finally {
+      act(() => useAuthStore.setState(previous));
+      URL.revokeObjectURL = previousRevoke;
+    }
   });
 });

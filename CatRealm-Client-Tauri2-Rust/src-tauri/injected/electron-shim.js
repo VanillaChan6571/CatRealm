@@ -59,6 +59,7 @@
     dismissDesktopNotifications,
     onDesktopNotificationClick: makeListener('desktop-notification-click'),
     getDesktopSources: (opts) => invoke('desktop_sources', { opts: opts ?? null }),
+    saveGameProcessJson: (games) => invoke('save_game_process_json', { games }),
     getDesktopAudioCaptureSupport: () => invoke('desktop_audio_capture_support'),
     startAppAudioCapture: (opts) => invoke('app_audio_capture_start', { opts: opts ?? null }),
     stopAppAudioCapture: (captureId) => invoke('app_audio_capture_stop', { captureId: captureId ?? null }),

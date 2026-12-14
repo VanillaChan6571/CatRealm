@@ -17,6 +17,10 @@ export function BotBadge({ isBot, size = 'sm', className = '' }: BotBadgeProps) 
   return (
     <span
       className={`inline-flex items-center rounded font-bold uppercase tracking-wide bg-indigo-600 text-white ${sizeClass} ${className}`}
+      // Gradient role names paint text with a transparent fill over a clipped
+      // background; the badge sits inside the name in chat, so it would
+      // inherit that fill and lose its "BOT" text. Paint with its own color.
+      style={{ WebkitTextFillColor: 'currentColor' }}
       title="Bot account"
     >
       <Bot className={iconClass} />

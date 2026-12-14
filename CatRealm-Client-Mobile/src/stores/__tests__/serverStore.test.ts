@@ -37,6 +37,17 @@ test('restores only the active account realm display cache', async () => {
   expect(useServerStore.getState().servers).toEqual([]);
 });
 
+test('hydrated Central Realm waits for channel visibility repair before opening its socket', async () => {
+  const savedRealm = 'https://realm.invalid';
+  jest.mocked(AsyncStorage.multiGet).mockImplementation(async (keys) => keys.map((key) => [key,
+    key === 'catrealm.mobile.active-server-id.v1:A' ? savedRealm : null]));
+
+  await useServerStore.getState().hydrate('A');
+
+  expect(useServerStore.getState().activeServerId).toBe(savedRealm);
+  expect(useServerStore.getState().realmChannelSyncPending).toBe(savedRealm);
+});
+
 test('a queued list from A is never encrypted or submitted as B', async () => {
   useServerStore.getState().reorderLayout([]);
   mockAuth = { user: { id: 'B', accountType: 'central' }, token: 'token-B', syncKey: 'key-B' };

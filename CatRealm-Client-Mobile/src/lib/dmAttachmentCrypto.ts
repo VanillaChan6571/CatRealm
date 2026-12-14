@@ -11,6 +11,8 @@ const CHUNK_BYTES = 256 * 1024;
 const MAX_PLAINTEXT_BYTES = 50 * 1024 * 1024;
 const MAX_METADATA_BYTES = 4096;
 const HEADER_BYTES = 28;
+// Header, record header, and the largest permitted authenticated metadata record.
+export const DM_ATTACHMENT_METADATA_PROBE_BYTES = HEADER_BYTES + 16 + MAX_METADATA_BYTES + 16;
 
 // A crash can leave plaintext previews in the OS cache. Remove leftovers when
 // this module first loads; active previews are separately removed on unmount.
@@ -64,6 +66,49 @@ function fileKey(secretBase64: string, conversationId: string, attachmentId: str
   if (secret.length !== 32) throw new Error('Invalid DM conversation key');
   const prk = hmac(SHA256, utf8ToBytes(conversationId), secret);
   return hmac(SHA256, prk, join(utf8ToBytes(`catrealm:dm-attachment:v1:${attachmentId}`), new Uint8Array([1])));
+}
+
+type AttachmentManifest = { name: string; mime: string; size: number; chunks: number };
+
+function parseManifest(metadataBytes: Uint8Array): AttachmentManifest {
+  let metadata: { name?: unknown; mime?: unknown; size?: unknown; chunks?: unknown };
+  try { metadata = JSON.parse(bytesToUtf8(metadataBytes)); }
+  catch { throw new Error('Invalid encrypted attachment metadata'); }
+  if (typeof metadata.name !== 'string' || typeof metadata.mime !== 'string'
+    || !Number.isInteger(metadata.size) || (metadata.size as number) < 0 || (metadata.size as number) > MAX_PLAINTEXT_BYTES
+    || metadata.chunks !== Math.ceil((metadata.size as number) / CHUNK_BYTES)) throw new Error('Invalid encrypted attachment manifest');
+  const mime = /^(image\/(?:jpeg|png|webp|gif|avif)|video\/(?:mp4|webm)|audio\/[a-z0-9.+-]+|application\/(?:pdf|zip|json)|text\/(?:plain|markdown|csv))$/i.test(metadata.mime)
+    ? metadata.mime : 'application/octet-stream';
+  return { name: cleanName(metadata.name), mime, size: metadata.size as number, chunks: metadata.chunks as number };
+}
+
+/** Authenticates the small encrypted manifest without downloading file contents. */
+export function decryptDmAttachmentManifest(
+  prefix: Uint8Array, secretBase64: string, conversationId: string, attachmentId: string, keyVersion: number,
+): AttachmentManifest {
+  fromHex(attachmentId);
+  if (prefix.length < HEADER_BYTES + 32 || prefix.length > DM_ATTACHMENT_METADATA_PROBE_BYTES) {
+    throw new Error('Invalid encrypted attachment metadata size');
+  }
+  if (hex(prefix.subarray(0, 8)) !== hex(MAGIC) || hex(prefix.subarray(8, 24)) !== attachmentId || readU32(prefix, 24) !== keyVersion) {
+    throw new Error('Encrypted attachment belongs to a different file or key');
+  }
+  const length = readU32(prefix, HEADER_BYTES + 12);
+  if (length < 16 || length > MAX_METADATA_BYTES + 16 || HEADER_BYTES + 16 + length > prefix.length) {
+    throw new Error('Invalid encrypted attachment record');
+  }
+  const cipher = new AES(fileKey(secretBase64, conversationId, attachmentId));
+  const gcm = new GCM(cipher);
+  try {
+    const nonce = prefix.subarray(HEADER_BYTES, HEADER_BYTES + 12);
+    const sealed = prefix.subarray(HEADER_BYTES + 16, HEADER_BYTES + 16 + length);
+    const opened = gcm.open(nonce, sealed, aad(conversationId, attachmentId, keyVersion, 0, 'meta'));
+    if (!opened) throw new Error('Encrypted attachment authentication failed');
+    return parseManifest(opened);
+  } finally {
+    gcm.clean();
+    cipher.clean();
+  }
 }
 
 async function readExact(handle: ReturnType<File['open']>, count: number): Promise<Uint8Array> {
@@ -156,16 +201,10 @@ export async function decryptDmAttachment(
       return opened;
     };
     const metadataBytes = await openRecord(MAX_METADATA_BYTES + 16, 0, 'meta');
-    let metadata: { name?: unknown; mime?: unknown; size?: unknown; chunks?: unknown };
-    try { metadata = JSON.parse(bytesToUtf8(metadataBytes)); }
-    catch { throw new Error('Invalid encrypted attachment metadata'); }
-    if (typeof metadata.name !== 'string' || typeof metadata.mime !== 'string'
-      || !Number.isInteger(metadata.size) || (metadata.size as number) < 0 || (metadata.size as number) > MAX_PLAINTEXT_BYTES
-      || metadata.chunks !== Math.ceil((metadata.size as number) / CHUNK_BYTES)) throw new Error('Invalid encrypted attachment manifest');
-    const size = metadata.size as number;
-    const chunks = metadata.chunks as number;
-    const mime = /^(image\/(?:jpeg|png|webp|gif|avif)|video\/(?:mp4|webm)|audio\/[a-z0-9.+-]+|application\/(?:pdf|zip|json)|text\/(?:plain|markdown|csv))$/i.test(metadata.mime)
-      ? metadata.mime : 'application/octet-stream';
+    const metadata = parseManifest(metadataBytes);
+    const size = metadata.size;
+    const chunks = metadata.chunks;
+    const mime = metadata.mime;
     const extension = ({ 'image/jpeg': '.jpg', 'image/png': '.png', 'image/webp': '.webp', 'image/gif': '.gif', 'image/avif': '.avif', 'video/mp4': '.mp4', 'video/webm': '.webm', 'application/pdf': '.pdf' } as Record<string, string>)[mime] ?? '.bin';
     output = new File(Paths.cache, `dm-open-${attachmentId}-${hex(getRandomBytes(8))}${extension}`);
     output.create();

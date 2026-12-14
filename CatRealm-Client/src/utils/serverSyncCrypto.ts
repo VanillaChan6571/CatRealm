@@ -35,6 +35,56 @@ async function deriveKey(token: string): Promise<CryptoKey> {
   return crypto.subtle.importKey('raw', hash, { name: 'AES-GCM' }, false, ['encrypt', 'decrypt']);
 }
 
+const DEFAULT_SYNC_JSON_CONTEXT = 'catrealm-sidebar-layout-v1';
+
+// A separate key keeps account settings out of the realm-list encryption domain.
+// The context also permits future settings to use distinct keys without changing
+// the established realm-list ciphertext format.
+async function deriveSyncJsonKey(syncKey: string, context: string): Promise<CryptoKey> {
+  if (!syncKey || !context) throw new Error('A sync key and context are required.');
+  const material = new TextEncoder().encode(`catrealm-sync-json-v1\0${context}\0${syncKey}`);
+  const hash = await crypto.subtle.digest('SHA-256', material);
+  return crypto.subtle.importKey('raw', hash, { name: 'AES-GCM' }, false, ['encrypt', 'decrypt']);
+}
+
+export async function encryptSyncJson(
+  value: unknown,
+  syncKey: string,
+  context = DEFAULT_SYNC_JSON_CONTEXT,
+): Promise<{ payload: string; iv: string }> {
+  const json = JSON.stringify(value);
+  if (json === undefined) throw new Error('A JSON value is required.');
+  const key = await deriveSyncJsonKey(syncKey, context);
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  const encrypted = await crypto.subtle.encrypt(
+    { name: 'AES-GCM', iv }, key, new TextEncoder().encode(json),
+  );
+  return { payload: bytesToBase64(new Uint8Array(encrypted)), iv: bytesToBase64(iv) };
+}
+
+export async function decryptSyncJson<T>(
+  payload: string,
+  iv: string,
+  syncKey: string,
+  context = DEFAULT_SYNC_JSON_CONTEXT,
+): Promise<T | null> {
+  try {
+    if (typeof payload !== 'string' || typeof iv !== 'string') return null;
+    const ivBytes = base64ToBytes(iv);
+    const dataBytes = base64ToBytes(payload);
+    if (ivBytes.byteLength !== 12 || dataBytes.byteLength < 16) return null;
+    const key = await deriveSyncJsonKey(syncKey, context);
+    const decrypted = await crypto.subtle.decrypt(
+      { name: 'AES-GCM', iv: new Uint8Array(toArrayBuffer(ivBytes)) },
+      key,
+      toArrayBuffer(dataBytes),
+    );
+    return JSON.parse(new TextDecoder().decode(new Uint8Array(decrypted))) as T;
+  } catch {
+    return null;
+  }
+}
+
 export async function encryptServerList(payload: ServerSyncPayload, token: string): Promise<{ payload: string; iv: string }> {
   const key = await deriveKey(token);
   const iv = crypto.getRandomValues(new Uint8Array(12));

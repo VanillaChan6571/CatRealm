@@ -153,8 +153,8 @@ export interface SettingsState {
   // Cat Lab — Composer text preview (self-view live message preview while typing)
   catLabTextPreview: boolean;
   setCatLabTextPreview: (value: boolean) => void;
-  catLabFullProfileButton: boolean;
-  setCatLabFullProfileButton: (value: boolean) => void;
+  catLabProfileTriptych: boolean;
+  setCatLabProfileTriptych: (value: boolean) => void;
   // Cat Lab — Per-person audio tracks (route participants to extra output devices)
   catLabAudioTracks: boolean;
   setCatLabAudioTracks: (value: boolean) => void;
@@ -191,6 +191,9 @@ export interface SettingsState {
   theme: string;
   motionIntensity: MotionIntensity;
   heavyAnimationsEnabled: boolean;
+  // Mewna standing in the empty space beside Home pages on wide windows.
+  showHomeMewna: boolean;
+  setShowHomeMewna: (value: boolean) => void;
   language: AppLanguage;
   timeFormat: '12' | '24';
   streamerMode: boolean;
@@ -277,7 +280,7 @@ const STORAGE_KEY = 'catrealm.settings';
 const SCREEN_SHARE_VIEWER_QUALITIES = ['auto', 'high', 'medium', 'low'] as const;
 const SCREEN_SHARE_DESKTOP_CAPTURE_MODES = ['auto', 'monitor-dxgi', 'window-wgc'] as const;
 
-type SettingsData = Omit<SettingsState, 'setAutoTryHttpRealmGateway' | 'setPlayGifAvatars' | 'setShowAvatarBackground' | 'setEnableImageThumbnailing' | 'setDisableEmbedAutoplay' | 'setTheaterCaptionsMode' | 'setTheaterCaptionsLanguage' | 'setEmoteSizePx' | 'setVoiceInputDeviceId' | 'setVoiceInputMode' | 'setVoiceOutputDeviceId' | 'setVoiceCallE2EEEnabled' | 'setReconnectToRealtimeChannels' | 'setVoiceUserVolume' | 'setVoiceUserVolumes' | 'clearVoiceUserVolumes' | 'setScreenshareFps' | 'setScreenshareResolution' | 'setScreenshareAudio' | 'setScreenshareDegradationPreference' | 'setScreenshareQualityPreset' | 'setScreenshareCodecPreference' | 'setScreenShareViewerQuality' | 'setScreenShareSimulcastEnabled' | 'setScreenShareHardwareEncoding' | 'setScreenShareEncoderBackend' | 'setScreenShareDesktopCaptureMode' | 'setScreenShareNativeWhipEnabled' | 'setScreenShareNativeProfile' | 'setScreenShareGpu' | 'setScreenShareNativeWhipSimulcastEnabled' | 'setScreenshareWizardCompletedAt' | 'setVoiceMuted' | 'setVoiceDeafened' | 'setNotificationsEnabled' | 'setSoundSetting' | 'setSoundVolume' | 'setNoiseGateEnabled' | 'setNoiseGateThreshold' | 'setRnnoiseEnabled' | 'setTheme' | 'setMotionIntensity' | 'setHeavyAnimationsEnabled' | 'setLanguage' | 'setTimeFormat' | 'setStreamerMode' | 'setStreamerModeAutoDetect' | 'setStreamerModeHidePI' | 'setStreamerModeDisableSounds' | 'setDebugServerStates' | 'setDebugCallingStates' | 'setDebugTheaterStates' | 'setDebugUIHoverInspector' | 'setDebugFpsOverlay' | 'setDebugGameActivity' | 'setForceMobileViewOnDesktop' | 'setOpenOnStartup' | 'setMinimizeToTray' | 'setOpenLinksInApp' | 'setGameActivityEnabled' | 'setDevBuilds' | 'setUpdateChannel' | 'setVoiceDebugConsoleEnabled' | 'setObsOverlayEnabled' | 'setObsOverlayPort' | 'setObsOverlayShowNames' | 'setObsOverlayAvatarSize' | 'setObsOverlayGrayscaleWhenSilent' | 'setObsOverlayHideWhenSilent' | 'setObsOverlaySquareIcons' | 'setObsOverlayReactiveAvatars' | 'setCatLabTextPreview' | 'setCatLabFullProfileButton' | 'setCatLabGifPicker' | 'setCatLabAudioTracks' | 'setCatLabAutoTranslate' | 'setCatLabAutoCompressUploads' | 'setVoiceBgMode' | 'setVoiceBgColors' | 'setVoiceBgPattern' | 'setVoiceBgAnimated' | 'setVoiceBgScene' | 'setVoiceBgImageUpdatedAt'>;
+type SettingsData = Omit<SettingsState, 'setAutoTryHttpRealmGateway' | 'setPlayGifAvatars' | 'setShowAvatarBackground' | 'setEnableImageThumbnailing' | 'setDisableEmbedAutoplay' | 'setTheaterCaptionsMode' | 'setTheaterCaptionsLanguage' | 'setEmoteSizePx' | 'setVoiceInputDeviceId' | 'setVoiceInputMode' | 'setVoiceOutputDeviceId' | 'setVoiceCallE2EEEnabled' | 'setReconnectToRealtimeChannels' | 'setVoiceUserVolume' | 'setVoiceUserVolumes' | 'clearVoiceUserVolumes' | 'setScreenshareFps' | 'setScreenshareResolution' | 'setScreenshareAudio' | 'setScreenshareDegradationPreference' | 'setScreenshareQualityPreset' | 'setScreenshareCodecPreference' | 'setScreenShareViewerQuality' | 'setScreenShareSimulcastEnabled' | 'setScreenShareHardwareEncoding' | 'setScreenShareEncoderBackend' | 'setScreenShareDesktopCaptureMode' | 'setScreenShareNativeWhipEnabled' | 'setScreenShareNativeProfile' | 'setScreenShareGpu' | 'setScreenShareNativeWhipSimulcastEnabled' | 'setScreenshareWizardCompletedAt' | 'setVoiceMuted' | 'setVoiceDeafened' | 'setNotificationsEnabled' | 'setSoundSetting' | 'setSoundVolume' | 'setNoiseGateEnabled' | 'setNoiseGateThreshold' | 'setRnnoiseEnabled' | 'setTheme' | 'setMotionIntensity' | 'setHeavyAnimationsEnabled' | 'setLanguage' | 'setTimeFormat' | 'setStreamerMode' | 'setStreamerModeAutoDetect' | 'setStreamerModeHidePI' | 'setStreamerModeDisableSounds' | 'setDebugServerStates' | 'setDebugCallingStates' | 'setDebugTheaterStates' | 'setDebugUIHoverInspector' | 'setDebugFpsOverlay' | 'setDebugGameActivity' | 'setForceMobileViewOnDesktop' | 'setOpenOnStartup' | 'setMinimizeToTray' | 'setOpenLinksInApp' | 'setGameActivityEnabled' | 'setDevBuilds' | 'setUpdateChannel' | 'setVoiceDebugConsoleEnabled' | 'setObsOverlayEnabled' | 'setObsOverlayPort' | 'setObsOverlayShowNames' | 'setObsOverlayAvatarSize' | 'setObsOverlayGrayscaleWhenSilent' | 'setObsOverlayHideWhenSilent' | 'setObsOverlaySquareIcons' | 'setObsOverlayReactiveAvatars' | 'setCatLabTextPreview' | 'setCatLabProfileTriptych' | 'setShowHomeMewna' | 'setCatLabGifPicker' | 'setCatLabAudioTracks' | 'setCatLabAutoTranslate' | 'setCatLabAutoCompressUploads' | 'setVoiceBgMode' | 'setVoiceBgColors' | 'setVoiceBgPattern' | 'setVoiceBgAnimated' | 'setVoiceBgScene' | 'setVoiceBgImageUpdatedAt'>;
 
 const DEFAULT_SETTINGS: SettingsData = {
   playGifAvatars: true,
@@ -384,7 +387,7 @@ const DEFAULT_SETTINGS: SettingsData = {
 
   // Cat Lab — Composer text preview
   catLabTextPreview: false,
-  catLabFullProfileButton: false,
+  catLabProfileTriptych: true,
   catLabAudioTracks: false,
   catLabAutoTranslate: false,
   catLabAutoCompressUploads: false,
@@ -400,6 +403,7 @@ const DEFAULT_SETTINGS: SettingsData = {
   theme: 'dark-cat',
   motionIntensity: 'middle',
   heavyAnimationsEnabled: true,
+  showHomeMewna: true,
   language: DEFAULT_LANGUAGE,
   timeFormat: '12',
   streamerMode: false,
@@ -433,6 +437,7 @@ const ONE_TIME_DEFAULT_CHANGES: ReadonlyArray<{ marker: string; apply: (settings
   { marker: 'catrealm:heavy-animations-default-on', apply: (s) => { s.heavyAnimationsEnabled = true; } },
   { marker: 'catrealm:avatar-background-default-off', apply: (s) => { s.showAvatarBackground = false; } },
   { marker: 'catrealm:ambience-sounds-default-on', apply: (s) => { s.soundAmbience = true; } },
+  { marker: 'catrealm:trio-profile-default-on', apply: (s) => { s.catLabProfileTriptych = true; } },
 ];
 
 /** Applies pending default changes; returns whether any were applied. */
@@ -810,6 +815,10 @@ export const useSettingsStore = create<SettingsState>((set, get) => {
       set({ heavyAnimationsEnabled: value });
       saveSettings({ ...getSnapshot(), heavyAnimationsEnabled: value });
     },
+    setShowHomeMewna: (value) => {
+      set({ showHomeMewna: value });
+      saveSettings({ ...getSnapshot(), showHomeMewna: value });
+    },
     setLanguage: (value) => {
       const language = LANGUAGE_OPTIONS.includes(value) ? value : DEFAULT_LANGUAGE;
       set({ language });
@@ -957,9 +966,9 @@ export const useSettingsStore = create<SettingsState>((set, get) => {
       set({ catLabTextPreview: value });
       saveSettings({ ...getSnapshot(), catLabTextPreview: value });
     },
-    setCatLabFullProfileButton: (value) => {
-      set({ catLabFullProfileButton: value });
-      saveSettings({ ...getSnapshot(), catLabFullProfileButton: value });
+    setCatLabProfileTriptych: (value) => {
+      set({ catLabProfileTriptych: value });
+      saveSettings({ ...getSnapshot(), catLabProfileTriptych: value });
     },
     setCatLabAudioTracks: (value) => {
       set({ catLabAudioTracks: value });

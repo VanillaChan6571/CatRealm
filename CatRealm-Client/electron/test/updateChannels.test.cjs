@@ -87,3 +87,27 @@ test('the explicit downgrade command alone permits returning to an older stable 
   assert.equal(f.updater.allowDowngrade, false);
   assert.equal(await f.available('1.8.8-dev.712'), false);
 });
+
+test('macOS installs the ready update without a second feed check', async () => {
+  let checks = 0;
+  let installs = 0;
+  const handlers = new Map();
+  const context = vm.createContext({
+    canAutoUpdate: true,
+    isMac: true,
+    updateDownloaded: true,
+    updateStatus: { state: 'downloaded', version: '1.9.9-dev.26' },
+    autoUpdater: {
+      checkForUpdates: async () => { checks++; return null; },
+      quitAndInstall: () => { installs++; },
+    },
+    handleAppIpc: (name, handler) => handlers.set(name, handler),
+    clearQueuedUpdateAction() {},
+    setImmediate: callback => callback(),
+  });
+  vm.runInContext(sourceBetween("handleAppIpc('install-update'", "\nhandleAppIpc('queue-next-update-install'"), context);
+
+  assert.equal((await handlers.get('install-update')()).ok, true);
+  assert.equal(checks, 0);
+  assert.equal(installs, 1);
+});

@@ -75,14 +75,18 @@ export function useSocket() {
   const accountSwitching = useAuthStore((s) => s.accountSwitching);
   const accountType = useAuthStore((s) => s.user?.accountType);
   const activeServerId = useServerStore((s) => s.activeServerId);
+  const realmChannelSyncPending = useServerStore((s) => s.realmChannelSyncPending);
+  const realmChannelSyncFailed = useServerStore((s) => s.realmChannelSyncFailed);
   const activeServer = useServerStore((s) =>
     s.activeServerId ? s.byId(s.activeServerId) : undefined,
   );
 
-  const socketUrl = accountSwitching ? null : activeServer?.url ?? serverUrl;
+  const realmOpening = !!activeServerId
+    && (realmChannelSyncPending === activeServerId || realmChannelSyncFailed === activeServerId);
+  const socketUrl = accountSwitching || realmOpening ? null : activeServer?.url ?? serverUrl;
   // A Central session is never a realm credential, including while a realm
   // token is missing or being refreshed.
-  const socketToken = accountSwitching ? null : resolveServerSocketToken(accountType, activeServer?.token, token);
+  const socketToken = accountSwitching || realmOpening ? null : resolveServerSocketToken(accountType, activeServer?.token, token);
   const dmSocketUrl = accountType === 'central' ? AUTH_BASE : socketUrl;
   const dmSocketToken = accountSwitching ? null : token;
 
@@ -102,6 +106,21 @@ export function useSocket() {
     });
     setActiveSocketUrl(socketUrl);
     const socket = connectSocket(socketUrl, socketToken);
+    // This effect owns one Realm socket. A list from it must never be written
+    // under a different Realm after the user switches servers.
+    const socketServerId = activeServerId;
+    let acceptsSocketLists = true;
+    const listStoreForSocket = () => {
+      if (!acceptsSocketLists || !socketServerId) return null;
+      const state = useServerStore.getState();
+      return state.activeServerId === socketServerId
+        && state.realmChannelSyncPending !== socketServerId
+        && state.realmChannelSyncFailed !== socketServerId
+        && state.byId(socketServerId)?.url === socketUrl
+        ? state
+        : null;
+    };
+    let serverDisconnectReconnectTimer: ReturnType<typeof setTimeout> | null = null;
     const memberSnapshotById = new Map<string, OnlineUser>();
     let fetchMembersInFlight = false;
     let lastMemberFetchAt = 0;
@@ -241,9 +260,52 @@ export function useSocket() {
       fetchTheaterRooms();
     };
 
+    // A mixed Realm may rename a local account when a Central user takes its
+    // username. The user ID and token remain valid; refresh the displayed name
+    // once on socket connect so saved-account labels follow the Realm record.
+    const refreshLocalIdentity = async () => {
+      if (accountType !== 'local') return;
+      const session = captureAccountSession();
+      try {
+        const response = await axios.get<Record<string, unknown>>(`${socketUrl.replace(/\/+$/, '')}/api/profile/me`, {
+          headers: { Authorization: `Bearer ${socketToken}`, 'X-CatRealm-Client': 'mobile' },
+          timeout: 15000,
+        });
+        const username = response.data?.username;
+        if (!session.isCurrent() || useAuthStore.getState().serverUrl !== socketUrl
+          || typeof username !== 'string' || !username || username === session.user?.username) return;
+        await useAuthStore.getState().applyProfile(response.data);
+      } catch (error) {
+        debugLog('useSocket', 'refreshLocalIdentity:error', { error: String(error) });
+      }
+    };
+
     const onServerConnect = () => {
+      if (serverDisconnectReconnectTimer) {
+        clearTimeout(serverDisconnectReconnectTimer);
+        serverDisconnectReconnectTimer = null;
+      }
       emitAppState(AppState.currentState, socket);
       resyncChannel();
+      void refreshLocalIdentity();
+    };
+
+    const onServerDisconnect = (reason: string) => {
+      if (reason !== 'io server disconnect' || serverDisconnectReconnectTimer) return;
+      // Account claiming and credential changes disconnect affected sockets.
+      // Socket.IO does not reconnect automatically after an explicit server disconnect.
+      const session = captureAccountSession();
+      serverDisconnectReconnectTimer = setTimeout(() => {
+        serverDisconnectReconnectTimer = null;
+        const currentRealm = activeServerId ? useServerStore.getState().byId(activeServerId) : null;
+        const stillActive = accountType === 'local'
+          ? useAuthStore.getState().serverUrl === socketUrl
+          : accountType === 'central' && useServerStore.getState().activeServerId === activeServerId
+            && currentRealm?.url === socketUrl;
+        if (session.isCurrent() && stillActive && !socket.connected) {
+          socket.connect();
+        }
+      }, 10000);
     };
 
     const onAppStateChange = (state: AppStateStatus) => {
@@ -267,6 +329,7 @@ export function useSocket() {
     };
 
     socket.on('connect', onServerConnect);
+    socket.on('disconnect', onServerDisconnect);
     const appStateSub = AppState.addEventListener('change', onAppStateChange);
     // If already connected when effect mounts, initialise immediately
     if (socket.connected) {
@@ -427,23 +490,25 @@ export function useSocket() {
     });
 
     socket.on('channel:list', (channels: Channel[]) => {
-      const serverId = useServerStore.getState().activeServerId;
+      const listStore = listStoreForSocket();
       debugLog('useSocket', 'event:channel:list', {
-        serverId,
+        serverId: socketServerId,
+        applied: !!listStore,
         count: channels.length,
         ids: channels.map((ch) => ch.id),
       });
-      if (serverId) useServerStore.getState().setChannels(serverId, channels);
+      if (listStore && socketServerId) listStore.setChannels(socketServerId, channels);
     });
 
     socket.on('category:list', (categories: Category[]) => {
-      const serverId = useServerStore.getState().activeServerId;
+      const listStore = listStoreForSocket();
       debugLog('useSocket', 'event:category:list', {
-        serverId,
+        serverId: socketServerId,
+        applied: !!listStore,
         count: categories.length,
         ids: categories.map((cat) => cat.id),
       });
-      if (serverId) useServerStore.getState().setCategories(serverId, categories);
+      if (listStore && socketServerId) listStore.setCategories(socketServerId, categories);
     });
 
     const isCentralRealmSocket = accountType === 'central' && !!activeServerId && socketUrl === activeServer?.url;
@@ -574,11 +639,14 @@ export function useSocket() {
     }
 
     return () => {
+      acceptsSocketLists = false;
       debugLog('useSocket', 'disconnect:server-socket', { socketUrl });
       stopCentralRealmRecovery?.();
       recountRealmUnread(socketUrl);
       appStateSub.remove();
       socket.off('connect', onServerConnect);
+      socket.off('disconnect', onServerDisconnect);
+      if (serverDisconnectReconnectTimer) clearTimeout(serverDisconnectReconnectTimer);
       socket.off('message:new');
       socket.off('safety:artifact:update');
       socket.off('bot:ephemeral');

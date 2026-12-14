@@ -3,8 +3,8 @@
 //
 // Pipeline:
 //   getUserMedia → AudioContext (48kHz) → SourceNode
-//     → [NoiseGateWorkletNode?]
-//     → [RNNoiseWorkletNode?]
+//     → [RNNoiseWorkletNode?]   (first, so the gate judges the cleaned signal
+//     → [NoiseGateWorkletNode?]   and background noise can't open it)
 //     → MediaStreamDestinationNode → processedStream → RTC
 //
 // When both are disabled, buildAudioPipeline() returns null and the raw
@@ -46,6 +46,22 @@ async function fetchWasmBinary(): Promise<ArrayBuffer> {
   return wasmFetchPromise;
 }
 
+/** An RNNoise worklet node on `ctx`; passes audio through if the model fails to start. */
+export async function createRnnoiseNode(ctx: AudioContext): Promise<AudioWorkletNode> {
+  const wasmBinary = await fetchWasmBinary();
+  await ctx.audioWorklet.addModule(rnnoiseUrl);
+  const rnNode = new AudioWorkletNode(ctx, 'rnnoise-processor', {
+    numberOfInputs: 1,
+    numberOfOutputs: 1,
+    outputChannelCount: [1],
+    processorOptions: { wasmBinary },
+  });
+  rnNode.port.onmessage = (ev) => {
+    if (ev.data?.type === 'rnnoise-error') console.warn('[Audio] RNNoise failed to start; passing audio through:', ev.data.message);
+  };
+  return rnNode;
+}
+
 export async function buildAudioPipeline(
   rawStream: MediaStream,
   opts: AudioPipelineOptions,
@@ -67,6 +83,12 @@ export async function buildAudioPipeline(
   const source = ctx.createMediaStreamSource(rawStream);
   let lastNode: AudioNode = source;
 
+  if (rnnoiseEnabled) {
+    const rnNode = await createRnnoiseNode(ctx);
+    lastNode.connect(rnNode);
+    lastNode = rnNode;
+  }
+
   let gateNode: AudioWorkletNode | null = null;
 
   if (noiseGateEnabled) {
@@ -80,19 +102,6 @@ export async function buildAudioPipeline(
     gateNode.port.postMessage({ thresholdDb });
     lastNode.connect(gateNode);
     lastNode = gateNode;
-  }
-
-  if (rnnoiseEnabled) {
-    const wasmBinary = await fetchWasmBinary();
-    await ctx.audioWorklet.addModule(rnnoiseUrl);
-    const rnNode = new AudioWorkletNode(ctx, 'rnnoise-processor', {
-      numberOfInputs: 1,
-      numberOfOutputs: 1,
-      outputChannelCount: [1],
-      processorOptions: { wasmBinary },
-    });
-    lastNode.connect(rnNode);
-    lastNode = rnNode;
   }
 
   const dest = ctx.createMediaStreamDestination();

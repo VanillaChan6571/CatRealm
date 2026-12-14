@@ -738,7 +738,7 @@ function isKlipyMediaUrl(url: string): boolean {
  * rendered it stays put, so a late disk-cache resolve can't swap it mid-render (Android Glide
  * clears the visible bitmap when the source changes).
  */
-function useChatImageSource(displayUrl: string, fullUrl: string, scope: string) {
+function useChatImageSource(displayUrl: string, fallbackUrl: string, scope: string) {
   const cachedUri = useCachedUri(displayUrl, scope);
   const [failedUris, setFailedUris] = useState<ReadonlySet<string>>(() => new Set());
   const [lockedUri, setLockedUri] = useState<string | null>(null);
@@ -748,7 +748,7 @@ function useChatImageSource(displayUrl: string, fullUrl: string, scope: string) 
     setLockedUri(null);
   }, [displayUrl]);
 
-  const candidate = [cachedUri, displayUrl, fullUrl].find((u): u is string => !!u && !failedUris.has(u)) ?? displayUrl;
+  const candidate = [cachedUri, displayUrl, fallbackUrl].find((u): u is string => !!u && !failedUris.has(u)) ?? displayUrl;
   const uri = lockedUri && !failedUris.has(lockedUri) ? lockedUri : candidate;
 
   const lockSource = useCallback(() => setLockedUri((prev) => prev ?? uri), [uri]);
@@ -758,7 +758,7 @@ function useChatImageSource(displayUrl: string, fullUrl: string, scope: string) 
     setFailedUris((prev) => new Set(prev).add(uri));
   }, [uri]);
 
-  return { uri, allFailed: failedUris.has(displayUrl) && failedUris.has(fullUrl), lockSource, markFailed };
+  return { uri, allFailed: failedUris.has(displayUrl) && failedUris.has(fallbackUrl), lockSource, markFailed };
 }
 
 function SingleChatImage({ block, shouldBlur, nsfwLabels, onReveal, onPress, serverUrl, imageScope, autoplay = true }: ImageSharedProps & { block: ImageBlock; autoplay?: boolean }) {
@@ -766,8 +766,11 @@ function SingleChatImage({ block, shouldBlur, nsfwLabels, onReveal, onPress, ser
   const { t } = useTranslation();
   const [containerW, setContainerW] = useState(0);
   const [naturalDim, setNaturalDim] = useState<{ w: number; h: number } | null>(null);
-  const displayUrl = block.thumbnailUrl ?? block.url;
-  const { uri: imageUri, allFailed, lockSource, markFailed } = useChatImageSource(displayUrl, block.url, imageScope ?? realmScope(serverUrl ?? displayUrl));
+  // Uploaded GIF thumbnails are still frames. Show the animated original once revealed.
+  const displayUrl = !shouldBlur && isGifMediaUrl(block.url, block.mime)
+    ? block.url : block.thumbnailUrl ?? block.url;
+  const fallbackUrl = displayUrl === block.url ? block.thumbnailUrl ?? block.url : block.url;
+  const { uri: imageUri, allFailed, lockSource, markFailed } = useChatImageSource(displayUrl, fallbackUrl, imageScope ?? realmScope(serverUrl ?? displayUrl));
   const klipyMedia = isKlipyMediaUrl(block.url);
   const maxWidth = klipyMedia ? KLIPY_IMAGE_MAX_WIDTH : SINGLE_IMAGE_MAX_WIDTH;
   const maxHeight = klipyMedia ? KLIPY_IMAGE_MAX_HEIGHT : 360;
@@ -849,8 +852,10 @@ function GalleryImage({ img, index, shouldBlur, nsfwLabels, onReveal, onPress, s
 }) {
   const theme = useTheme();
   const { t } = useTranslation();
-  const displayUrl = img.thumbnailUrl ?? img.url;
-  const { uri, allFailed, lockSource, markFailed } = useChatImageSource(displayUrl, img.url, imageScope ?? realmScope(serverUrl ?? displayUrl));
+  const displayUrl = !shouldBlur && isGifMediaUrl(img.url, img.mime)
+    ? img.url : img.thumbnailUrl ?? img.url;
+  const fallbackUrl = displayUrl === img.url ? img.thumbnailUrl ?? img.url : img.url;
+  const { uri, allFailed, lockSource, markFailed } = useChatImageSource(displayUrl, fallbackUrl, imageScope ?? realmScope(serverUrl ?? displayUrl));
   const { loaded, transition, markLoaded } = useImageReveal(displayUrl);
   const smoothImageLoading = useSettingsStore((s) => s.smoothImageLoading);
   const loadingProps = imageLoadingProps(smoothImageLoading, transition);
@@ -875,7 +880,7 @@ function GalleryImage({ img, index, shouldBlur, nsfwLabels, onReveal, onPress, s
           <Pressable onPress={() => onPress(img)} style={{ flex: 1 }}>
             {!loaded && !allFailed && <ImagePlaceholder mark />}
             {allFailed && <ImageFailed width={GALLERY_THUMB} height={GALLERY_THUMB} />}
-            <ExpoImage source={{ uri }} style={{ width: GALLERY_THUMB, height: GALLERY_THUMB }} contentFit="cover" cachePolicy="disk" recyclingKey={displayUrl} transition={loadingProps.transition} allowDownscaling={loadingProps.allowDownscaling} onLoad={handleLoad} onError={markFailed} accessibilityLabel={img.name ?? t('chat.imageAlt')} />
+            <ExpoImage source={{ uri }} style={{ width: GALLERY_THUMB, height: GALLERY_THUMB }} contentFit="cover" cachePolicy="disk" recyclingKey={displayUrl} autoplay transition={loadingProps.transition} allowDownscaling={loadingProps.allowDownscaling} onLoad={handleLoad} onError={markFailed} accessibilityLabel={img.name ?? t('chat.imageAlt')} />
           </Pressable>
           <GifFavoriteStarOverlay url={img.url} mime={img.mime} />
         </View>

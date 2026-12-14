@@ -1,7 +1,7 @@
 import { Blob as NodeBlob, File as NodeFile } from 'node:buffer';
 import { createDecipheriv, hkdfSync, webcrypto } from 'node:crypto';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { decryptDmAttachment, encryptDmAttachment } from '../dmAttachmentCrypto';
+import { decryptDmAttachment, decryptDmAttachmentMetadataPrefix, DM_ATTACHMENT_METADATA_PROBE_BYTES, encryptDmAttachment } from '../dmAttachmentCrypto';
 
 const conversationId = 'conversation-1';
 const keyVersion = 7;
@@ -25,7 +25,7 @@ beforeEach(() => {
 });
 afterEach(() => vi.unstubAllGlobals());
 
-describe('V2 DM attachment format', () => {
+describe('encrypted DM attachment format', () => {
   it('round trips empty and multi-chunk files and authenticates the metadata', async () => {
     for (const size of [0, 300_001]) {
       const content = Uint8Array.from({ length: size }, (_, index) => index % 251);
@@ -56,6 +56,46 @@ describe('V2 DM attachment format', () => {
       }
       expect(offset).toBe(bytes.length);
       expect(Buffer.concat(parts)).toEqual(Buffer.from(content));
+    }
+  });
+
+  it('preserves video WebM metadata through encryption', async () => {
+    const content = Uint8Array.of(0x1a, 0x45, 0xdf, 0xa3, 1, 2, 3, 4);
+    const source = new NodeFile([content], 'clip.webm', { type: 'video/webm' }) as unknown as File;
+    const encrypted = await encryptDmAttachment(source, secretBase64, conversationId, keyVersion);
+    expect(encrypted.file.type).toBe('application/octet-stream');
+    const decrypted = await decryptDmAttachment(encrypted.file, secretBase64, conversationId, encrypted.attachmentId, keyVersion);
+    expect(decrypted.name).toBe('clip.webm');
+    expect(decrypted.mime).toBe('video/webm');
+    expect(Buffer.from(await decrypted.blob.arrayBuffer())).toEqual(Buffer.from(content));
+  });
+
+  it('does not open a V3-era attachment with the old V2 conversation secret', async () => {
+    const oldV2Secret = Buffer.from(webcrypto.getRandomValues(new Uint8Array(32))).toString('base64');
+    const freshV3Secret = Buffer.from(webcrypto.getRandomValues(new Uint8Array(32))).toString('base64');
+    const v3KeyVersion = keyVersion + 1;
+    const source = new NodeFile([new Uint8Array([1, 2, 3])], 'photo.png', { type: 'image/png' }) as unknown as File;
+    const encrypted = await encryptDmAttachment(source, freshV3Secret, conversationId, v3KeyVersion);
+
+    expect(freshV3Secret).not.toBe(oldV2Secret);
+    await expect(decryptDmAttachment(encrypted.file, oldV2Secret, conversationId, encrypted.attachmentId, v3KeyVersion)).rejects.toThrow();
+    const opened = await decryptDmAttachment(encrypted.file, freshV3Secret, conversationId, encrypted.attachmentId, v3KeyVersion);
+    expect(Buffer.from(await opened.blob.arrayBuffer())).toEqual(Buffer.from([1, 2, 3]));
+  });
+
+  it('authenticates image versus WebM metadata from a bounded prefix', async () => {
+    for (const [name, mime] of [['photo.png', 'image/png'], ['clip.webm', 'video/webm']]) {
+      const source = new NodeFile([new Uint8Array(300_001).fill(7)], name, { type: mime }) as unknown as File;
+      const encrypted = await encryptDmAttachment(source, secretBase64, conversationId, keyVersion);
+      const prefix = encrypted.file.slice(0, DM_ATTACHMENT_METADATA_PROBE_BYTES);
+      expect(prefix.size).toBe(DM_ATTACHMENT_METADATA_PROBE_BYTES);
+      const metadata = await decryptDmAttachmentMetadataPrefix(prefix, secretBase64, conversationId, encrypted.attachmentId, keyVersion);
+      expect(metadata).toEqual({ name, mime, size: 300_001, chunks: 2 });
+
+      const tampered = new Uint8Array(await prefix.arrayBuffer());
+      tampered[45] ^= 1;
+      await expect(decryptDmAttachmentMetadataPrefix(new NodeBlob([tampered]) as Blob, secretBase64, conversationId, encrypted.attachmentId, keyVersion)).rejects.toThrow();
+      await expect(decryptDmAttachmentMetadataPrefix(prefix, secretBase64, conversationId, encrypted.attachmentId, keyVersion + 1)).rejects.toThrow();
     }
   });
 

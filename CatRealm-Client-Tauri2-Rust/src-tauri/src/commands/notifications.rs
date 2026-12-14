@@ -37,8 +37,13 @@ pub struct NotificationRequest {
     pub icon_url: Option<String>,
 }
 
+/// Source kinds the renderer may raise or dismiss; same list as Electron's main.cjs.
+fn valid_source_kind(kind: &str) -> bool {
+    matches!(kind, "dm" | "server" | "group")
+}
+
 fn valid_request(request: &NotificationRequest) -> bool {
-    matches!(request.source_kind.as_str(), "dm" | "server")
+    valid_source_kind(&request.source_kind)
         && !request.id.is_empty()
         && request.id.len() <= 128
         && !request.source_id.is_empty()
@@ -80,7 +85,7 @@ pub async fn desktop_notification_show(app: AppHandle, payload: NotificationRequ
 
 #[tauri::command]
 pub async fn desktop_notification_dismiss(target: NotificationTarget) -> Value {
-    if !matches!(target.source_kind.as_str(), "dm" | "server") {
+    if !valid_source_kind(&target.source_kind) {
         return json!({ "ok": false });
     }
     #[cfg(windows)]
@@ -412,6 +417,8 @@ mod tests {
             body: "b".into(),
             icon_url: None,
         };
+        assert!(valid_request(&request));
+        request.source_kind = "group".into();
         assert!(valid_request(&request));
         request.source_kind = "other".into();
         assert!(!valid_request(&request));

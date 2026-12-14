@@ -24,6 +24,8 @@ export default function CentralLoginScreen() {
 
   const centralLogin = useAuthStore((s) => s.centralLogin);
   const centralPasskeyLogin = useAuthStore((s) => s.centralPasskeyLogin);
+  const serverInfo = useAuthStore((s) => s.serverInfo);
+  const serverUrl = useAuthStore((s) => s.serverUrl);
   const user = useAuthStore((s) => s.user);
   const token = useAuthStore((s) => s.token);
   const loading = useAuthStore((s) => s.loading);
@@ -167,6 +169,13 @@ export default function CentralLoginScreen() {
           <Text variant="caption" color={theme.colors.text3} style={{ textAlign: 'center' }}>
             {t('auth.centralAccountsDesc')}
           </Text>
+          {serverInfo && serverUrl && serverInfo.mode !== 'decentral_only' ? (
+            <Pressable minHit={32} onPress={() => router.push({ pathname: '/(auth)/local-login', params: { accountChoice: 'central_fallback' } })}>
+              <Text variant="caption" color={theme.colors.text3} style={{ textAlign: 'center' }}>
+                Sign in to this Realm with an enrolled local password or authenticator
+              </Text>
+            </Pressable>
+          ) : null}
       </AuthCard>
     </AuthScreenShell>
   );

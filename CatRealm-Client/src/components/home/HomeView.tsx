@@ -5,7 +5,7 @@ import { useFriendStore } from '../../stores/friendStore';
 import { useAuthStore } from '../../stores/authStore';
 import { useDMStore } from '../../stores/dmStore';
 import { useUIStore } from '../../stores/uiStore';
-import { useServerStore } from '../../stores/serverStore';
+import { useServerStore, type ServerEntry } from '../../stores/serverStore';
 import { useChannelStore } from '../../stores/channelStore';
 import { useGroupChatStore } from '../../stores/groupChatStore';
 import { useCallStore } from '../../stores/callStore';
@@ -105,6 +105,8 @@ import { Check, Clock3, Crown, Lock, Users, X } from 'lucide-react';
 import { dmContextPreviewText } from '../../lib/dmContext';
 import { SafetyReportModal, type SafetyReportTarget } from '../chat/SafetyReportModal';
 import { hiddenSafetyArtifactKeys, hideSafetyAttachments, hideSafetyLinks, reportableSafetyArtifacts } from '../../lib/safetyReporting';
+import { attachmentThumbnailUrl } from '../../lib/attachmentThumbnail';
+import { HomeMewna } from './HomeMewna';
 
 interface HomeViewProps {
   tab: Tab;
@@ -161,6 +163,12 @@ function notificationLabel(notification: CentralNotification) {
       ? `${String(payload.otherDisplayName ?? payload.otherUsername ?? notification.actorName ?? 'Someone')}: ${dmContextPreviewText(notification.localPreviewText)}`
       : `${String(payload.otherDisplayName ?? payload.otherUsername ?? notification.actorName ?? 'Someone')} sent you a message`;
   }
+  if (notification.type === 'group_message') {
+    // Group messages are end-to-end encrypted, so Central only knows the names.
+    const sender = String(payload.senderDisplayName ?? payload.senderUsername ?? notification.actorName ?? 'Someone');
+    const group = typeof payload.groupName === 'string' && payload.groupName ? payload.groupName : 'a group chat';
+    return `${sender} sent a message in ${group}`;
+  }
   if (notification.type === 'server_mention') {
     const channel = typeof payload.channelName === 'string' && payload.channelName ? ` in #${payload.channelName}` : '';
     return `${String(payload.senderUsername ?? notification.actorName ?? 'Someone')} mentioned you${channel}`;
@@ -171,7 +179,7 @@ function notificationLabel(notification: CentralNotification) {
   return notification.type.replace(/_/g, ' ');
 }
 
-type NotificationFilter = 'all' | 'unread' | 'dms' | 'mentions' | 'friends';
+type NotificationFilter = 'all' | 'unread' | 'dms' | 'groups' | 'mentions' | 'friends';
 
 function fallbackRealmName(url: string) {
   try {
@@ -181,11 +189,75 @@ function fallbackRealmName(url: string) {
   }
 }
 
+function payloadString(value: unknown): string | null {
+  return typeof value === 'string' && value ? value : null;
+}
+
+/**
+ * Who sent it, with where it came from as a corner badge: a realm mention
+ * shows the sender's avatar with the realm icon, a group message the sender
+ * with the group's avatar. Mentions stored before Central kept the sender
+ * avatar show the realm icon instead of a letter.
+ */
+function NotificationAvatar({ notification, servers }: { notification: CentralNotification; servers: ServerEntry[] }) {
+  const payload = notification.payload ?? {};
+  let name = String(payload.otherDisplayName ?? payload.otherUsername ?? payload.fromUsername ?? notification.actorName ?? 'Someone');
+  let mainUrl: string | null | undefined = resolveAvatarUrl(
+    payloadString(payload.otherAvatar) ?? payloadString(payload.fromAvatar) ?? undefined, AUTH_BASE, 'central',
+  );
+  let badge: { url: string | null | undefined; name: string; square: boolean } | null = null;
+
+  if (notification.type === 'server_mention') {
+    const server = servers.find((entry) => entry.url === notification.sourceId);
+    const realmIcon = server ? resolveServerIcon(server) : null;
+    const senderAvatar = passiveImageUrl(payloadString(payload.senderAvatarUrl));
+    name = String(payload.senderUsername ?? notification.actorName ?? 'Someone');
+    mainUrl = senderAvatar ?? realmIcon;
+    if (senderAvatar) badge = { url: realmIcon, name: server?.name ?? fallbackRealmName(notification.sourceId), square: true };
+  } else if (notification.type === 'group_message') {
+    name = String(payload.senderDisplayName ?? payload.senderUsername ?? notification.actorName ?? 'Someone');
+    mainUrl = resolveAvatarUrl(payloadString(payload.senderAvatar) ?? undefined, AUTH_BASE, 'central');
+    badge = {
+      url: resolveAvatarUrl(payloadString(payload.groupAvatar) ?? undefined, AUTH_BASE, 'central'),
+      name: payloadString(payload.groupName) ?? 'Group',
+      square: false,
+    };
+  }
+
+  return (
+    <div className="relative h-9 w-9 shrink-0">
+      <AvatarImage
+        src={mainUrl ?? undefined}
+        alt={name}
+        size={36}
+        fallback={<span className="flex h-9 w-9 items-center justify-center rounded-full bg-bg-hover text-xs text-text-secondary">{name.slice(0, 1).toUpperCase()}</span>}
+        className="h-9 w-9 rounded-full object-cover"
+      />
+      {badge && (
+        <span className={`absolute -bottom-1 -right-1 flex h-[18px] w-[18px] items-center justify-center overflow-hidden bg-bg-hover ring-2 ring-bg-elevated ${badge.square ? 'rounded-md' : 'rounded-full'}`}>
+          {badge.url ? (
+            <AvatarImage
+              src={badge.url}
+              alt={badge.name}
+              size={18}
+              fallback={<span className="text-[9px] font-semibold leading-none text-text-secondary">{badge.name.slice(0, 1).toUpperCase()}</span>}
+              className="h-full w-full object-cover"
+            />
+          ) : (
+            <span className="text-[9px] font-semibold leading-none text-text-secondary">{badge.name.slice(0, 1).toUpperCase()}</span>
+          )}
+        </span>
+      )}
+    </div>
+  );
+}
+
 
 const NO_MENTION_USERS: { id: string; username: string }[] = [];
 export function HomeView({ tab, setTab, onMobileBack }: HomeViewProps) {
   const { t } = useTranslation();
   const [activityNowMs, setActivityNowMs] = useState(() => Date.now());
+  const homeScrollRef = useRef<HTMLDivElement>(null);
   const notesActiveId = usePersonalNotesStore((s) => s.activeNoteId);
   const notesActiveTitle = usePersonalNotesStore((s) => s.notes.find((n) => n.id === s.activeNoteId)?.title ?? null);
   const notesStorageUsed = usePersonalNotesStore((s) => s.storageUsed);
@@ -296,6 +368,11 @@ export function HomeView({ tab, setTab, onMobileBack }: HomeViewProps) {
           conversation?.otherAvatar ?? (typeof payload.otherAvatar === 'string' ? payload.otherAvatar : null),
         );
       }
+      return;
+    }
+    if (notification.type === 'group_message') {
+      setTab?.('groupChats');
+      useGroupChatStore.getState().selectGroup(notification.sourceId);
       return;
     }
     if (notification.type === 'server_mention') {
@@ -437,6 +514,7 @@ export function HomeView({ tab, setTab, onMobileBack }: HomeViewProps) {
     return notificationItems.filter((notification) => {
       if (notificationFilter === 'unread' && notification.readAt) return false;
       if (notificationFilter === 'dms' && notification.type !== 'dm_message') return false;
+      if (notificationFilter === 'groups' && notification.type !== 'group_message') return false;
       if (notificationFilter === 'mentions' && notification.type !== 'server_mention') return false;
       if (notificationFilter === 'friends' && notification.type !== 'friend_request') return false;
       if (notificationRealmFilter !== 'all') {
@@ -450,6 +528,7 @@ export function HomeView({ tab, setTab, onMobileBack }: HomeViewProps) {
     all: notificationItems.length,
     unread: notificationItems.filter((notification) => !notification.readAt).length,
     dms: notificationItems.filter((notification) => notification.type === 'dm_message').length,
+    groups: notificationItems.filter((notification) => notification.type === 'group_message').length,
     mentions: notificationItems.filter((notification) => notification.type === 'server_mention').length,
     friends: notificationItems.filter((notification) => notification.type === 'friend_request').length,
   }), [notificationItems]);
@@ -801,6 +880,16 @@ export function HomeView({ tab, setTab, onMobileBack }: HomeViewProps) {
     if (!activeGroupChatId) return;
     void loadGroupChatMessages(activeGroupChatId);
   }, [tab, activeGroupChatId, loadGroupChatMessages]);
+
+  // Tell the group store when a group is actually on screen, so incoming
+  // messages elsewhere stay unread and still notify.
+  // Only an instance showing a group touches the flag: the mobile layout can
+  // mount other HomeViews (notifications, requests) at the same time.
+  useEffect(() => {
+    if (tab !== 'groupChats' || !activeGroupChatId) return;
+    useGroupChatStore.getState().setGroupViewOpen(true);
+    return () => { useGroupChatStore.getState().setGroupViewOpen(false); };
+  }, [tab, activeGroupChatId]);
 
   useEffect(() => {
     if (tab !== 'groupChats') return;
@@ -1709,8 +1798,10 @@ export function HomeView({ tab, setTab, onMobileBack }: HomeViewProps) {
     const resolvedUrl = /^https?:\/\//i.test(message.attachmentUrl)
       ? message.attachmentUrl
       : `${AUTH_BASE}${message.attachmentUrl}`;
-    const primaryThumbnailUrl = message.attachments?.[0]?.thumbnailUrl ?? message.attachments?.[0]?.thumbnail_url ?? null;
-    const resolvedDisplayUrl = enableImageThumbnailing && primaryThumbnailUrl
+    const primaryThumbnailUrl = attachmentThumbnailUrl(message.attachments?.[0], enableImageThumbnailing, {
+      mime: message.attachmentType, url: message.attachmentUrl,
+    });
+    const resolvedDisplayUrl = primaryThumbnailUrl
       ? (/^https?:\/\//i.test(primaryThumbnailUrl) ? primaryThumbnailUrl : `${AUTH_BASE}${primaryThumbnailUrl}`)
       : resolvedUrl;
     const isRevealed = !!revealedGroupMediaByMessageId[message.id];
@@ -2727,7 +2818,7 @@ export function HomeView({ tab, setTab, onMobileBack }: HomeViewProps) {
   }
 
   return (
-    <div className="flex-1 bg-bg-primary flex flex-col min-w-0">
+    <div className="relative flex-1 bg-bg-primary flex flex-col min-w-0">
       <div className="px-6 h-12 flex items-center justify-between border-b border-border shrink-0">
         <h3 className="text-sm font-semibold text-text-primary">
           {tab === 'notifications' && t('nav.notifications')}
@@ -2816,7 +2907,11 @@ export function HomeView({ tab, setTab, onMobileBack }: HomeViewProps) {
         )}
       </div>
 
-      <div className={`flex-1 min-h-0 ${tab !== 'notes' ? 'overflow-y-auto p-6' : 'overflow-hidden'}`}>
+      {/* Mewna stands in the empty column beside these pages on wide windows. */}
+      {(tab === 'friends' || tab === 'notifications' || tab === 'pending') && (
+        <HomeMewna scrollRef={homeScrollRef} layoutKey={tab} />
+      )}
+      <div ref={homeScrollRef} className={`flex-1 min-h-0 ${tab !== 'notes' ? 'overflow-y-auto p-6' : 'overflow-hidden'}`}>
         {/* Personal Notes */}
         {tab === 'notes' && <PersonalNotesView />}
 
@@ -2829,6 +2924,7 @@ export function HomeView({ tab, setTab, onMobileBack }: HomeViewProps) {
                   ['all', 'All'],
                   ['unread', 'Unread'],
                   ['dms', 'DMs'],
+                  ['groups', 'Group DMs'],
                   ['mentions', 'Mentions'],
                   ['friends', 'Friends'],
                 ] as Array<[NotificationFilter, string]>).map(([value, label]) => (
@@ -2901,24 +2997,7 @@ export function HomeView({ tab, setTab, onMobileBack }: HomeViewProps) {
                   >
                     <div className="flex items-start justify-between gap-3">
                       <div className="flex min-w-0 items-start gap-3">
-                        {(() => {
-                          const payloadAvatar = typeof payload.otherAvatar === 'string'
-                            ? payload.otherAvatar
-                            : typeof payload.fromAvatar === 'string'
-                              ? payload.fromAvatar
-                              : null;
-                          const payloadName = String(payload.otherDisplayName ?? payload.otherUsername ?? payload.fromUsername ?? notification.actorName ?? 'Someone');
-                          const avatarUrl = resolveAvatarUrl(payloadAvatar ?? undefined, AUTH_BASE, 'central');
-                          return (
-                            <AvatarImage
-                              src={avatarUrl}
-                              alt={payloadName}
-                              size={36}
-                              fallback={<span className="flex h-9 w-9 items-center justify-center rounded-full bg-bg-hover text-xs text-text-secondary">{payloadName.slice(0, 1).toUpperCase()}</span>}
-                              className="h-9 w-9 shrink-0 rounded-full object-cover"
-                            />
-                          );
-                        })()}
+                        <NotificationAvatar notification={notification} servers={servers} />
                         <div className="min-w-0">
                           <p className="text-sm font-medium text-text-primary">{notificationLabel(notification)}</p>
                           {preview && (

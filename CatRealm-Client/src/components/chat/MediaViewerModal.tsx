@@ -13,6 +13,7 @@ import {
   Check,
 } from 'lucide-react';
 import { useUIStore } from '../../stores/uiStore';
+import { useAuthStore } from '../../stores/authStore';
 import { useSettingsStore } from '../../stores/settingsStore';
 import { writeClipboardItems, writeClipboardText } from '../../lib/clipboard';
 import { formatMessageTime } from '../../utils/formatTime';
@@ -45,6 +46,8 @@ type MediaViewerData = {
   index?: number;
   /** Inline playback state of the item that was expanded. */
   playback?: MediaViewerPlayback;
+  /** The viewer owns and revokes this temporary plaintext URL on exit. */
+  privateEncryptedMedia?: { objectUrl: string; ownerId: string; ownerToken: string };
 };
 
 const KLIPY_LOGO_URL = `${import.meta.env.BASE_URL}klipy/KLIPY%20Light%20with%20logo.svg`;
@@ -98,7 +101,18 @@ export function MediaViewerModal() {
   const activeModal = useUIStore((s) => s.activeModal);
   const modalData = useUIStore((s) => s.modalData) as MediaViewerData | null;
   const closeModal = useUIStore((s) => s.closeModal);
+  const accountId = useAuthStore((s) => s.user?.id);
+  const sessionToken = useAuthStore((s) => s.token);
   const timeFormat = useSettingsStore((s) => s.timeFormat);
+  const privateMedia = activeModal === 'mediaViewer' ? modalData?.privateEncryptedMedia : undefined;
+
+  useEffect(() => {
+    const url = privateMedia?.objectUrl;
+    return () => { if (url) URL.revokeObjectURL(url); };
+  }, [privateMedia?.objectUrl]);
+  useEffect(() => {
+    if (privateMedia && (privateMedia.ownerId !== accountId || privateMedia.ownerToken !== sessionToken)) closeModal();
+  }, [privateMedia, accountId, sessionToken, closeModal]);
 
   const [zoom, setZoom] = useState(1);
   const [isDragging, setIsDragging] = useState(false);
@@ -296,13 +310,13 @@ export function MediaViewerModal() {
             />
           )}
 
-          <button
+          {!privateMedia && <button
             onClick={() => setForwardOpen(true)}
             className="w-8 h-8 flex items-center justify-center rounded hover:bg-white/10 text-white/70 hover:text-white transition-colors"
             title="Forward"
           >
             <Share2 size={16} />
-          </button>
+          </button>}
 
           <button
             onClick={() => { void handleDownload(); }}
@@ -312,13 +326,13 @@ export function MediaViewerModal() {
             <Download size={16} />
           </button>
 
-          <button
+          {!privateMedia && <button
             onClick={() => window.open(current.url, '_blank')}
             className="w-8 h-8 flex items-center justify-center rounded hover:bg-white/10 text-white/70 hover:text-white transition-colors"
             title="Open in browser"
           >
             <ExternalLink size={16} />
-          </button>
+          </button>}
 
           {/* ... dropdown */}
           <div className="relative">
@@ -349,13 +363,13 @@ export function MediaViewerModal() {
                       Copy Image
                     </button>
                   )}
-                  <button
+                  {!privateMedia && <button
                     onClick={copyLink}
                     className="w-full flex items-center gap-2.5 px-3 py-2 text-sm text-text-primary hover:bg-bg-hover transition-colors text-left"
                   >
                     <Copy size={14} className="shrink-0" />
                     Copy Link
-                  </button>
+                  </button>}
                   <button
                     onClick={() => setShowDetails((v) => !v)}
                     className="w-full flex items-center gap-2.5 px-3 py-2 text-sm text-text-primary hover:bg-bg-hover transition-colors text-left"
@@ -474,7 +488,7 @@ export function MediaViewerModal() {
         </div>
       )}
 
-      {forwardOpen && (
+      {forwardOpen && !privateMedia && (
         <MediaForwardDialog url={current.url} createdAt={current.createdAt} onClose={() => setForwardOpen(false)} />
       )}
     </div>

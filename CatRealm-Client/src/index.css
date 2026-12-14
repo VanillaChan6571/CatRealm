@@ -38,6 +38,14 @@
   --color-accent-hover: #6a4de0;
   --color-danger: #f23f42;
   --color-success: #23a559;
+  /* Category header colours (blue, pink, green, amber, violet, cyan), each
+     at least 4.5:1 on the theme's sidebar; every theme defines its own. */
+  --color-category-1: #8fa8ff;
+  --color-category-2: #f5a3c7;
+  --color-category-3: #6fd6a8;
+  --color-category-4: #ffc36b;
+  --color-category-5: #c3b0ff;
+  --color-category-6: #6fd3e6;
   --color-warning: #f0b232;
   --color-border: #3f4147;
 }
@@ -356,33 +364,67 @@ body:not(.heavy-fx) .call-live-banner::after {
   to { opacity: 0.9; }
 }
 
-/* Gray dot with a yellow glowing layer that fades in and out. Only opacity
-   animates, so a member list full of sleeping users stays off the main thread
-   (pulsing background-color/box-shadow repainted every display frame). */
-@keyframes sleepPulse {
-  0%, 100% { opacity: 0; }
-  50% { opacity: 1; }
+/* Sleeping status: three gray Zs with the yellow highlight hopping from one Z
+   to the next every 0.5s. The yellow copy (::after) is clipped to one Z and
+   the clip jumps with steps(1), so the picture changes only twice a second.
+   That is the cheapest always-on indicator measured: ~0.1 MB/s of
+   renderer-to-GPU traffic for five sleepers on a 165 Hz monitor, against
+   ~0.2-0.4 MB/s for the old stepped pulsing dot and ~4.3 MB/s for the
+   original smooth one (any smooth loop sends the GPU process a full frame
+   every display refresh). The Zs are SVG strokes so they look the same in
+   every font, and the markup stays a single `status-sleeping` element. */
+@keyframes sleepZzzInline {
+  0% { clip-path: inset(0 61.4% 0 0); }
+  33.333% { clip-path: inset(0 30% 0 38.6%); }
+  66.667%, 100% { clip-path: inset(0 0 0 70%); }
 }
 
-/* Layered so `absolute` dots on avatars keep their own positioning. */
+@keyframes sleepZzzBadge {
+  0% { clip-path: inset(0 51.9% 0 0); }
+  33.333% { clip-path: inset(0 23.8% 0 48.1%); }
+  66.667%, 100% { clip-path: inset(0 0 0 76.2%); }
+}
+
+/* Layered so `absolute` badges on avatars keep their own positioning. */
 @layer base {
   .status-sleeping { position: relative; }
 }
 
+/* Inline (next to a name): no dot, just the Zzz, 7:5 so it scales with
+   whichever height the dot was given (w-2 / w-2.5 / ...). */
 .status-sleeping {
-  background-color: #6d6f78;
+  width: auto;
+  aspect-ratio: 7 / 5;
+  border-radius: 0;
+  background: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 14 10' fill='none' stroke='%236d6f78' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath stroke-width='1.3' d='M.8 5.2H5L.8 9.3H5'/%3E%3Cpath stroke-width='1.15' d='M5.8 3.4h3.6L5.8 7h3.6'/%3E%3Cpath stroke-width='1' d='M10.2 1.4h3l-3 3h3'/%3E%3C/svg%3E") center / 100% 100% no-repeat;
 }
 
 .status-sleeping::after {
   content: '';
   position: absolute;
   inset: 0;
-  border-radius: inherit;
-  background-color: #ffd166;
-  box-shadow: 0 0 6px rgba(255, 209, 102, 0.6);
-  opacity: 0;
   pointer-events: none;
-  animation: sleepPulse 2s ease-in-out infinite;
+  background: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 14 10' fill='none' stroke='%23ffd166' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath stroke-width='1.3' d='M.8 5.2H5L.8 9.3H5'/%3E%3Cpath stroke-width='1.15' d='M5.8 3.4h3.6L5.8 7h3.6'/%3E%3Cpath stroke-width='1' d='M10.2 1.4h3l-3 3h3'/%3E%3C/svg%3E") center / 100% 100% no-repeat;
+  animation: sleepZzzInline 1.5s steps(1, end) infinite;
+}
+
+/* Badge on an avatar (absolute with a ring border, or inside a ring wrapper):
+   keep the round shape and put the Zzz on a dark disc so it reads over any
+   avatar art. The Zs are inset so the corners stay inside the circle. */
+.status-sleeping:is(.absolute, .border, .border-2),
+:is(.border-2, .border-4) > .status-sleeping {
+  /* Back to the Tailwind size (w-4, w-2.5, ...) the inline rule overrode. */
+  width: revert-layer;
+  aspect-ratio: auto;
+  border-radius: 9999px;
+  background: var(--color-bg-deepest) url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='none' stroke='%236d6f78' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath stroke-width='1.7' d='M1.5 9H7l-5.5 5.5H7'/%3E%3Cpath stroke-width='1.4' d='M8.4 5.6h3.4L8.4 9h3.4'/%3E%3Cpath stroke-width='1.2' d='M12.6 2.6H15L12.6 5H15'/%3E%3C/svg%3E") center / 78% 78% no-repeat;
+}
+
+.status-sleeping:is(.absolute, .border, .border-2)::after,
+:is(.border-2, .border-4) > .status-sleeping::after {
+  inset: 11%;
+  background: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='none' stroke='%23ffd166' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath stroke-width='1.7' d='M1.5 9H7l-5.5 5.5H7'/%3E%3Cpath stroke-width='1.4' d='M8.4 5.6h3.4L8.4 9h3.4'/%3E%3Cpath stroke-width='1.2' d='M12.6 2.6H15L12.6 5H15'/%3E%3C/svg%3E") center / 100% 100% no-repeat;
+  animation-name: sleepZzzBadge;
 }
 
 /* Voice call background — animated patterns (Appearance settings) */
@@ -412,8 +454,16 @@ body:not(.heavy-fx) .call-live-banner::after {
 }
 
 .voice-bg-animated-mesh {
-  /* Oversized so the slow rotation never exposes edges. */
-  inset: -35% !important;
+  /* A centered square as wide as the area's width + height: at least its
+     diagonal, so the slow rotation never exposes a corner on any window shape
+     (a fixed -35% inset broke past a 1.7:1 aspect ratio). Sized from the
+     voice-bg-container query container. */
+  inset: auto !important;
+  left: 50% !important;
+  top: 50% !important;
+  width: calc(100cqw + 100cqh);
+  height: calc(100cqw + 100cqh);
+  translate: -50% -50%;
   animation: voiceBgSpin 90s linear infinite;
 }
 
@@ -845,6 +895,35 @@ body.heavy-fx .call-live-banner {
   animation: callLiveSparkle 3.2s linear infinite;
 }
 
+/* Always-on loops run stepped. Even a compositor-only animation (transform or
+   opacity) makes the renderer send a full new frame to the GPU process on
+   every display refresh: measured at ~4.3 MB/s of renderer-to-GPU IPC on a
+   165 Hz monitor for a single sleeping-status dot, shown in Task Manager as
+   constant disk read/write. With steps() the value only changes a few times a
+   second, so the frames in between carry no damage and the traffic drops to
+   ~0.2 MB/s. These loops only run with Heavier animations (see the
+   body:not(.heavy-fx) rule above), so they step at ~16 updates/s.
+   Step counts are per keyframe segment: 0%→50% and 50%→100%. */
+.discover-nav-button,
+.discover-add-server-button,
+.logout-shiny-button,
+.call-live-banner,
+.discover-nav-button::before,
+.discover-add-server-button::before,
+.logout-shiny-button::before,
+.call-live-banner::before,
+.catlab-feature-card::before {
+  /* breatheLift / breatheGlow: 1.4s segments */
+  animation-timing-function: steps(22, end);
+}
+
+.discover-nav-button::after,
+.logout-shiny-button::after,
+.call-live-banner::after {
+  /* discoverSparkle / callLiveSparkle: 1.6s segments */
+  animation-timing-function: steps(26, end);
+}
+
 .avatar-bg {
   background-color: var(--color-accent);
 }
@@ -871,6 +950,12 @@ body.avatar-bg-disabled .avatar-bg-muted {
   --color-accent:       #9b77ff;
   --color-accent-hover: #8866ee;
   --color-border:       #4a3578;
+  --color-category-1: #a9b8ff;
+  --color-category-2: #ffb3d6;
+  --color-category-3: #7fe0b5;
+  --color-category-4: #ffd08a;
+  --color-category-5: #d9c9ff;
+  --color-category-6: #86dcec;
 }
 
 [data-theme="angel-cat"] {
@@ -886,6 +971,12 @@ body.avatar-bg-disabled .avatar-bg-muted {
   --color-accent:       #6b44f0;
   --color-accent-hover: #5a35d9;
   --color-border:       #c9a5e8;
+  --color-category-1: #24318a;
+  --color-category-2: #8c1a4c;
+  --color-category-3: #0f5c3b;
+  --color-category-4: #6e3a00;
+  --color-category-5: #4a1f9e;
+  --color-category-6: #0b5160;
 }
 
 [data-theme="midnight-cat"] {
@@ -901,6 +992,64 @@ body.avatar-bg-disabled .avatar-bg-muted {
   --color-accent:       #7c5cff;
   --color-accent-hover: #6a4de0;
   --color-border:       #1c1c1e;
+  --color-category-1: #8fa8ff;
+  --color-category-2: #f5a3c7;
+  --color-category-3: #6fd6a8;
+  --color-category-4: #ffc36b;
+  --color-category-5: #c3b0ff;
+  --color-category-6: #6fd3e6;
+}
+
+/* GlassCat: static macOS-inspired depth, with blur limited to the main sidebar. */
+[data-theme="apple-glass"] {
+  --color-bg-deepest:   rgb(12 22 39 / 0.82);
+  --color-bg-sidebar:   rgb(36 54 79 / 0.78);
+  --color-bg-chat:      rgb(25 39 62 / 0.82);
+  --color-bg-hover:     rgb(94 119 158 / 0.46);
+  --color-bg-input:     rgb(13 26 45 / 0.78);
+  --color-bg-elevated:  rgb(48 65 91 / 0.88);
+  --color-text-primary:   #f8fbff;
+  --color-text-secondary: #d4e1f3;
+  --color-text-muted:     #a1b5d0;
+  --color-accent:       #5368c4;
+  --color-accent-hover: #667bd6;
+  --color-border:       rgb(213 229 255 / 0.24);
+  --color-category-1: #a9c1ff;
+  --color-category-2: #ffb8d8;
+  --color-category-3: #86e3bb;
+  --color-category-4: #ffd38f;
+  --color-category-5: #d2c4ff;
+  --color-category-6: #8de0f0;
+  background: #0b1528;
+}
+
+[data-theme="apple-glass"] body {
+  background-image:
+    radial-gradient(ellipse 65% 75% at 10% 10%, rgb(104 161 219 / 0.35), transparent 75%),
+    radial-gradient(ellipse 55% 70% at 90% 85%, rgb(135 99 212 / 0.34), transparent 75%),
+    linear-gradient(135deg, #13233e, #0b1528 55%, #1c2348);
+}
+
+[data-theme="apple-glass"] [data-glass-pane] {
+  background-image: linear-gradient(155deg, rgb(255 255 255 / 0.13), transparent 42%);
+  box-shadow: inset 0 1px 0 rgb(255 255 255 / 0.17);
+  -webkit-backdrop-filter: blur(14px) saturate(1.2);
+  backdrop-filter: blur(14px) saturate(1.2);
+}
+
+@media (prefers-reduced-transparency: reduce) {
+  [data-theme="apple-glass"] {
+    --color-bg-deepest: #101b2d;
+    --color-bg-sidebar: #2d405e;
+    --color-bg-chat: #223450;
+    --color-bg-input: #17283e;
+    --color-bg-elevated: #354765;
+  }
+
+  [data-theme="apple-glass"] [data-glass-pane] {
+    -webkit-backdrop-filter: none;
+    backdrop-filter: none;
+  }
 }
 
 .invite-backdrop {
@@ -1445,4 +1594,140 @@ body.heavy-fx.compositor-browser .invite-card-breathe {
     animation: none;
     rotate: 1.5deg;
   }
+}
+
+/* Cat Lab three-screen profile: screens bob gently and a two-layer starfield
+   twinkles behind them. Only transform/opacity animate (compositor-only), so
+   like .radio-night these stay on without .heavy-fx; the global
+   prefers-reduced-motion rule freezes them. */
+.profile-float {
+  animation: profileFloat 7s ease-in-out infinite;
+  will-change: transform;
+}
+@keyframes profileFloat {
+  0%, 100% { transform: translateY(0); }
+  50% { transform: translateY(-8px); }
+}
+
+.profile-stars {
+  position: fixed;
+  inset: 0;
+  overflow: hidden;
+  pointer-events: none;
+}
+.profile-stars::before,
+.profile-stars::after {
+  content: '';
+  position: absolute;
+  inset: -10%;
+  background-repeat: repeat;
+}
+.profile-stars::before {
+  background-image:
+    radial-gradient(3.1px 3.1px at 14px 26px, rgba(255, 255, 255, 0.95) 35%, transparent 75%),
+    radial-gradient(2.2px 2.2px at 92px 140px, rgba(222, 229, 255, 0.85) 35%, transparent 75%),
+    radial-gradient(4.0px 4.0px at 178px 46px, rgba(214, 195, 255, 0.85) 35%, transparent 75%),
+    radial-gradient(2.6px 2.6px at 250px 190px, rgba(197, 241, 255, 0.8) 35%, transparent 75%),
+    radial-gradient(2.2px 2.2px at 318px 92px, rgba(255, 255, 255, 0.85) 35%, transparent 75%),
+    radial-gradient(4.4px 4.4px at 60px 230px, rgba(255, 255, 255, 0.8) 35%, transparent 75%);
+  background-size: 360px 260px;
+  animation: profileTwinkleA 4.2s ease-in-out infinite alternate;
+}
+.profile-stars::after {
+  background-image:
+    radial-gradient(2.6px 2.6px at 40px 70px, rgba(255, 255, 255, 0.85) 35%, transparent 75%),
+    radial-gradient(4.8px 4.8px at 150px 20px, rgba(198, 237, 255, 0.85) 35%, transparent 75%),
+    radial-gradient(2.2px 2.2px at 210px 160px, rgba(197, 232, 255, 0.8) 35%, transparent 75%),
+    radial-gradient(3.5px 3.5px at 290px 120px, rgba(179, 154, 255, 0.85) 35%, transparent 75%),
+    radial-gradient(2.2px 2.2px at 110px 200px, rgba(255, 255, 255, 0.8) 35%, transparent 75%);
+  background-size: 330px 240px;
+  animation:
+    profileTwinkleB 6.3s ease-in-out infinite alternate,
+    profileStarDrift 90s linear infinite;
+}
+@keyframes profileTwinkleA {
+  from { opacity: 0.25; }
+  to { opacity: 0.9; }
+}
+@keyframes profileTwinkleB {
+  from { opacity: 0.85; }
+  to { opacity: 0.2; }
+}
+@keyframes profileStarDrift {
+  from { transform: translate3d(0, 0, 0); }
+  to { transform: translate3d(-330px, -120px, 0); }
+}
+
+/* App tour guide: a small bounce while she "talks" (the text types out) and a
+   pop when her pose changes. Transform-only; the global reduced-motion rule
+   freezes both. */
+.tour-guide-talk {
+  animation: tourGuideTalk 0.36s ease-in-out infinite alternate;
+}
+@keyframes tourGuideTalk {
+  from { transform: translateY(0) rotate(-0.6deg); }
+  to { transform: translateY(-4px) rotate(0.6deg); }
+}
+.tour-guide-pop {
+  animation: tourGuidePop 260ms ease-out both;
+  transform-origin: bottom center;
+}
+@keyframes tourGuidePop {
+  0% { opacity: 0; transform: translateY(10px) scale(0.86); }
+  70% { opacity: 1; transform: translateY(0) scale(1.04); }
+  100% { opacity: 1; transform: translateY(0) scale(1); }
+}
+
+/* CatRealm Radio "Winter Vibes" strip: an icy drifting sky with falling snow.
+   Like .radio-night, only transform/opacity animate, so it stays on without
+   .heavy-fx; the global reduced-motion rule freezes it. */
+.radio-winter {
+  position: relative;
+  overflow: hidden;
+  isolation: isolate;
+  background-color: #0b1a2e;
+  box-shadow:
+    inset 0 0 0 1px rgba(186, 230, 253, 0.2),
+    inset 0 0 14px rgba(56, 189, 248, 0.22);
+}
+.radio-winter::before {
+  content: '';
+  position: absolute;
+  inset: 0 -100%;
+  z-index: -1;
+  background: linear-gradient(110deg, #0b1a2e 0%, #12355a 20%, #1e4f7a 38%, #2b5f8a 52%, #163e66 70%, #1b2f55 86%, #0b1a2e 100%);
+  animation: radioNightDrift 30s ease-in-out infinite alternate;
+  will-change: transform;
+}
+.radio-winter::after {
+  content: '';
+  position: absolute;
+  inset: -100% 0 0;
+  z-index: -1;
+  pointer-events: none;
+  background-image:
+    radial-gradient(1.6px 1.6px at 6% 10%, rgba(255, 255, 255, 0.9) 50%, transparent 52%),
+    radial-gradient(1.2px 1.2px at 19% 34%, rgba(224, 242, 254, 0.85) 50%, transparent 52%),
+    radial-gradient(2px 2px at 33% 18%, #fff 50%, transparent 52%),
+    radial-gradient(1.3px 1.3px at 47% 42%, rgba(224, 242, 254, 0.85) 50%, transparent 52%),
+    radial-gradient(1.8px 1.8px at 61% 8%, #fff 50%, transparent 52%),
+    radial-gradient(1.2px 1.2px at 74% 30%, rgba(224, 242, 254, 0.9) 50%, transparent 52%),
+    radial-gradient(2px 2px at 88% 16%, #fff 50%, transparent 52%),
+    radial-gradient(1.4px 1.4px at 95% 44%, rgba(224, 242, 254, 0.85) 50%, transparent 52%);
+  background-size: 100% 50%;
+  animation: radioSnowFall 9s linear infinite;
+  will-change: transform;
+}
+@keyframes radioSnowFall {
+  from { transform: translateY(0); }
+  to { transform: translateY(50%); }
+}
+
+/* Radio station wheel opening. */
+.radio-wheel-in {
+  animation: radioWheelIn 180ms ease-out both;
+}
+@keyframes radioWheelIn {
+  from { opacity: 0; transform: scale(0.9); }
+  to { opacity: 1; transform: scale(1); }
 }

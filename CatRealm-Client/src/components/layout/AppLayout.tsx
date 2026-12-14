@@ -58,7 +58,6 @@ import { PinConfirmModal } from './PinConfirmModal';
 import { HomeView } from '../home/HomeView';
 import { HomeNav } from '../home/HomeNav';
 import { AddServerModal } from '../home/AddServerModal';
-import { SocialProfileEditorView } from './SocialProfileEditorView';
 import type { Tab } from '../home/HomeNav';
 import { VoiceFloatingBar } from './VoiceFloatingBar';
 import { VoiceScreenSharePopout } from './VoiceScreenSharePopout';
@@ -98,6 +97,7 @@ import { useViewedChannels } from '../../hooks/useViewedChannels';
 import { useViewAsRoleStore } from '../../stores/viewAsRoleStore';
 import { logViewAsRoleDebug } from '../../lib/viewAsRoleDebug';
 import type { Role } from '../../types';
+import { ChannelPinOptionsModal } from './ChannelPinOptionsModal';
 
 export function AppLayout() {
   useSocket();
@@ -135,8 +135,6 @@ export function AppLayout() {
   const modalData = useUIStore((s) => s.modalData);
   const closeModal = useUIStore((s) => s.closeModal);
   const openModal = useUIStore((s) => s.openModal);
-  const activeFullscreenView = useUIStore((s) => s.activeFullscreenView);
-  const closeFullscreenView = useUIStore((s) => s.closeFullscreenView);
   const createInviteOpen = useUIStore((s) => s.createInviteModalOpen);
   const setCreateInviteModalOpen = useUIStore((s) => s.setCreateInviteModalOpen);
   const voiceBarRetracted = useUIStore((s) => s.voiceBarRetracted);
@@ -173,7 +171,7 @@ export function AppLayout() {
   const voiceActiveChannelId = useVoiceStore((s) => s.activeChannelId);
   const theaterActiveChannelId = useTheaterStore((s) => s.activeChannelId);
   // Keep floating controls clear of settings and other full-screen overlays.
-  const showVoiceBar = !!voiceActiveChannelId && !voiceBarRetracted && !activeModal && !activeFullscreenView;
+  const showVoiceBar = !!voiceActiveChannelId && !voiceBarRetracted && !activeModal;
   const activeDMCall = useCallStore((s) => s.activeDMCall);
   const activeGroupCall = useCallStore((s) => s.activeGroupCall);
   const isCallSharingScreen = useCallStore((s) => s.isSharingScreen);
@@ -204,8 +202,12 @@ export function AppLayout() {
       if (channelId && useServerStore.getState().activeServerUrl === target.sourceId) {
         useChannelStore.getState().setActiveChannel(channelId);
       }
+    } else if (target.sourceKind === 'group') {
+      goHome();
+      setHomeTab('groupChats');
+      selectGroupChat(target.sourceId);
     }
-  }), [goHome, openDMConversation]);
+  }), [goHome, openDMConversation, selectGroupChat]);
   useEffect(() => {
     if (activeModal !== 'dm' || !isCentral || useUIStore.getState().activeModal !== 'dm') return;
     const target = modalData as { userId?: string; username?: string; avatar?: string | null } | null;
@@ -737,9 +739,7 @@ export function AppLayout() {
         <PasskeyRecommendationBanner />
         <PrivateBrowsingBanner />
 
-        {activeFullscreenView === 'socialProfileEditor' ? (
-          <SocialProfileEditorView onBack={closeFullscreenView} />
-        ) : isMobile ? (
+        {isMobile ? (
           /* ── MOBILE LAYOUT — mirrors the mobile app (bottom dock) ── */
           <MobileShell homeTab={homeTab} setHomeTab={setHomeTab} roleViewBanner={roleViewBanner} />
         ) : (
@@ -798,6 +798,7 @@ export function AppLayout() {
         </DynamicImportBoundary>
         <AmbiencePixelsOverlay />
         <PinConfirmModal />
+        <ChannelPinOptionsModal />
       </TaskbarDock>
     );
   }
@@ -849,7 +850,7 @@ export function AppLayout() {
         </div>
 
         {/* Member list - always visible on desktop, toggle on mobile */}
-        <div className="shrink-0 md:relative fixed inset-y-0 right-0 z-20">
+        <div className="shrink-0 md:relative fixed inset-y-0 right-0 z-20" data-tour="realm-members">
           <div
             className={`h-full transition-all duration-300 ease-out overflow-hidden ${memberListOpen ? 'w-full md:w-60 opacity-100 translate-x-0' : 'w-0 opacity-0 translate-x-full pointer-events-none'}`}
           >
@@ -874,6 +875,7 @@ export function AppLayout() {
       </DynamicImportBoundary>
       <AmbiencePixelsOverlay />
       <PinConfirmModal />
+      <ChannelPinOptionsModal />
       <TemplateImportOverlay />
     </TaskbarDock>
   );

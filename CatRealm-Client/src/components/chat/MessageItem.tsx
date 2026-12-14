@@ -40,6 +40,7 @@ import { InlineChatVideo } from './InlineChatVideo';
 import type { MediaViewerPlayback } from '../../lib/chatMedia';
 import { SafetyReportModal, type SafetyReportTarget } from './SafetyReportModal';
 import { hiddenSafetyArtifactKeys, hideSafetyAttachments, hideSafetyLinks, reportableSafetyArtifacts } from '../../lib/safetyReporting';
+import { attachmentThumbnailUrl } from '../../lib/attachmentThumbnail';
 
 function formatExpiryLabel(expiresAt: number): string {
   const diff = expiresAt - Date.now();
@@ -231,7 +232,7 @@ function RegularMessageItem({ message, showHeader, isHighlighted, isScheduled }:
   useEffect(() => {
     const handler = (e: Event) => {
       const { messageId } = (e as CustomEvent<{ messageId: string }>).detail;
-      if (messageId === message.id) {
+      if (messageId === message.id && canEdit) {
         setEditContent(message.content);
         setEditing(true);
       }
@@ -239,7 +240,7 @@ function RegularMessageItem({ message, showHeader, isHighlighted, isScheduled }:
     window.addEventListener('message:edit', handler);
     return () => window.removeEventListener('message:edit', handler);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [message.id]);
+  }, [message.id, canEdit]);
 
   const handleEdit = () => {
     setEditContent(message.content);
@@ -279,10 +280,13 @@ function RegularMessageItem({ message, showHeader, isHighlighted, isScheduled }:
     }
   };
 
-  // Optimistic send lifecycle — ghost (gray) while sending, red + retry on fail.
+  // Optimistic send lifecycle — gray "awaiting arrival" box while sending,
+  // gray + "unconfirmed" (no retry, it may still land) on timeout, red + retry
+  // only when the server actually rejected it.
   const isSending = message.status === 'sending';
+  const isUnconfirmed = message.status === 'unconfirmed';
   const isFailed = message.status === 'failed';
-  const isPending = isSending || isFailed;
+  const isPending = isSending || isUnconfirmed || isFailed;
   const pendingNonce = message.client_nonce ?? null;
 
   // --- Build context block ---
@@ -391,8 +395,8 @@ function RegularMessageItem({ message, showHeader, isHighlighted, isScheduled }:
     <div className="flex gap-2 mt-1 overflow-x-auto pb-1">
       {gridAttachments.map((att, idx) => {
         const fullUrl = att.url.startsWith('http') ? att.url : `${serverUrl}${att.url}`;
-        const thumbnailUrl = att.thumbnailUrl ?? att.thumbnail_url ?? null;
-        const displayUrl = enableImageThumbnailing && thumbnailUrl
+        const thumbnailUrl = attachmentThumbnailUrl(att, enableImageThumbnailing);
+        const displayUrl = thumbnailUrl
           ? (thumbnailUrl.startsWith('http') ? thumbnailUrl : `${serverUrl}${thumbnailUrl}`)
           : fullUrl;
         const mimeType = att.mime || att.type || '';
@@ -691,7 +695,7 @@ function RegularMessageItem({ message, showHeader, isHighlighted, isScheduled }:
     reactionContent: reactionContentNode,
     isGrouped: !showHeader,
     showAvatar: showHeader,
-    highlightClassName: `${isPinned ? 'bg-bg-hover/40' : ''} ${isMention ? 'bg-pink-500/10' : ''} ${isHighlighted ? 'chat-jump-highlight' : ''} ${isScheduled ? 'ring-1 ring-yellow-400/30 bg-yellow-400/5 rounded-md' : ''} ${isFailed ? 'opacity-80' : ''}`,
+    highlightClassName: `${isPinned ? 'bg-bg-hover/40' : ''} ${isMention ? 'bg-pink-500/10' : ''} ${isHighlighted ? 'chat-jump-highlight' : ''} ${isScheduled ? 'ring-1 ring-yellow-400/30 bg-yellow-400/5 rounded-md' : ''} ${isFailed ? 'opacity-80' : ''} ${isUnconfirmed ? 'opacity-60' : ''}`,
     entranceClassName: isSending ? 'message-ghost-in' : undefined,
     isEditing: editing,
     editContent,
@@ -726,7 +730,42 @@ function RegularMessageItem({ message, showHeader, isHighlighted, isScheduled }:
 
   return (
     <>
-      <SharedMessageRow adapter={adapter} />
+      {isSending || isUnconfirmed ? (
+        <div className="mx-2 my-1 rounded-md border border-border bg-bg-hover/60 pb-1">
+          <SharedMessageRow adapter={adapter} />
+          <div className="flex items-center gap-2 pl-[68px] pr-3 text-xs font-medium text-text-muted" role="status">
+            {isSending ? (
+              <span>Awaiting Upload Arrival…</span>
+            ) : (
+              <>
+                <span>Arrival unconfirmed.</span>
+                {pendingNonce && (
+                  <>
+                    {/* Safe: the retry reuses the nonce, which the realm dedupes. */}
+                    <button
+                      type="button"
+                      onClick={() => retryMessage(pendingNonce)}
+                      className="underline underline-offset-2 hover:text-text-primary transition-colors"
+                    >
+                      Retry
+                    </button>
+                    <span>·</span>
+                    <button
+                      type="button"
+                      onClick={() => dismissFailedMessage(pendingNonce)}
+                      className="underline underline-offset-2 hover:text-text-primary transition-colors"
+                    >
+                      Dismiss
+                    </button>
+                  </>
+                )}
+              </>
+            )}
+          </div>
+        </div>
+      ) : (
+        <SharedMessageRow adapter={adapter} />
+      )}
       <SafetyReportModal
         realm
         target={safetyReportTarget}

@@ -85,7 +85,7 @@ function ImageField({ label, hint, value, serverUrl, channelId, shape, onChange,
       const form = new FormData();
       form.append('file', file);
       form.append('channelId', channelId);
-      const res = await createApi().post<{ url: string }>('/api/uploads/chat', form, {
+      const res = await createApi().post<{ url: string }>(`/api/uploads/chat?channelId=${encodeURIComponent(channelId)}`, form, {
         headers: { 'Content-Type': 'multipart/form-data' },
       });
       onChange(res.data.url);

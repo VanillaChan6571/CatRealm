@@ -2,10 +2,11 @@
 //!
 //! Reuses the update infrastructure the Electron client (Sparky) already relies
 //! on: CI publishes `CatRealm-Sushi_<version>_x64-setup.exe` plus a per-channel
-//! manifest `<channel>-sushi.yml` (version / path / sha512) to
+//! signed manifest `<channel>-sushi.yml` (version / path / sha512) to
 //! `https://catrealm.app/downloads/win/`. This module reads that manifest,
-//! compares versions, downloads the installer with progress, verifies its
-//! sha512, and runs it silently — emitting `app-update-status` events in the
+//! verifies its Ed25519 publisher signature, compares versions, downloads the
+//! installer with progress, verifies its sha512, and runs it silently — emitting
+//! `app-update-status` events in the
 //! exact shape the shared renderer's DesktopUpdateBanner + Updates tab consume.
 //!
 //! Windows-only (the only installer target). Non-Windows reports `unsupported`,
@@ -19,8 +20,16 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tauri::{AppHandle, Emitter, Manager, State};
 
+#[path = "signed_manifest.rs"]
+mod signed_manifest;
+
 #[cfg(windows)]
 const DEFAULT_UPDATE_BASE: &str = "https://catrealm.app/downloads/win/";
+#[cfg(windows)]
+const UPDATE_PUBLIC_KEY_B64: &str = match option_env!("CATREALM_SUSHI_UPDATE_PUBLIC_KEY") {
+    Some(key) => key,
+    None => "",
+};
 #[cfg(windows)]
 const MAX_AUTO_RETRIES: u32 = 3;
 
@@ -80,6 +89,14 @@ struct Manifest {
     version: String,
     path: String,
     sha512: Option<String>,
+}
+
+#[cfg(windows)]
+fn parse_signed_manifest(bytes: &[u8], public_key_b64: &str) -> Result<Manifest, String> {
+    let signed_body = signed_manifest::verify_signed_manifest(bytes, public_key_b64)?;
+    let body = std::str::from_utf8(signed_body)
+        .map_err(|_| "Update manifest is not UTF-8.".to_string())?;
+    parse_manifest(body).ok_or_else(|| "Update manifest was malformed.".to_string())
 }
 
 /// Strip a single pair of matching surrounding quotes and trim.
@@ -189,6 +206,7 @@ struct UpdaterInner {
     status: Option<Value>,
     downloaded_path: Option<PathBuf>,
     downloaded_version: Option<String>,
+    downloaded_sha512: Option<String>,
     /// Install as soon as a download finishes (the renderer's "Force" action).
     queued_install: bool,
     /// Relax the strictly-newer check (set by downgrade_client).
@@ -262,6 +280,7 @@ pub fn set_update_channel(app: AppHandle, state: State<AppState>, channel: Strin
         let mut guard = state.updater.inner.lock().unwrap();
         guard.downloaded_path = None;
         guard.downloaded_version = None;
+        guard.downloaded_sha512 = None;
         guard.queued_install = false;
         guard.allow_downgrade = false;
     }
@@ -359,6 +378,7 @@ pub fn downgrade_client(app: AppHandle, state: State<AppState>) -> Value {
         guard.allow_downgrade = true;
         guard.downloaded_path = None;
         guard.downloaded_version = None;
+        guard.downloaded_sha512 = None;
     }
     spawn_check(app, state.updater.clone(), "latest".to_string());
     json!({ "ok": true })
@@ -373,6 +393,7 @@ pub fn clear_and_retry_update(app: AppHandle, state: State<AppState>) -> Value {
         let mut guard = state.updater.inner.lock().unwrap();
         guard.downloaded_path = None;
         guard.downloaded_version = None;
+        guard.downloaded_sha512 = None;
     }
     // Wipe any partial download so the retry starts clean.
     if let Some(dir) = updates_dir(&app) {
@@ -493,7 +514,7 @@ fn run_update_flow(app: &AppHandle, inner: &Arc<Mutex<UpdaterInner>>, channel: &
 
     let base = update_base();
     let manifest_url = format!("{}{}", base, channel_to_manifest_file(channel));
-    let manifest = match fetch_manifest(&agent, &manifest_url) {
+    let manifest = match fetch_manifest(&agent, &manifest_url, UPDATE_PUBLIC_KEY_B64) {
         Ok(manifest) => manifest,
         Err(message) => {
             emit_status(app, inner, json!({ "state": "error", "message": message }));
@@ -508,7 +529,7 @@ fn run_update_flow(app: &AppHandle, inner: &Arc<Mutex<UpdaterInner>>, channel: &
         return;
     }
 
-    // We execute the downloaded installer, so an integrity hash is mandatory.
+    // The verified publisher manifest must bind the installer to a full hash.
     let Some(expected_sha) = manifest.sha512.clone() else {
         emit_status(
             app,
@@ -517,6 +538,10 @@ fn run_update_flow(app: &AppHandle, inner: &Arc<Mutex<UpdaterInner>>, channel: &
         );
         return;
     };
+    if expected_sha.len() != 128 || !expected_sha.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        emit_status(app, inner, json!({ "state": "error", "message": "Signed update manifest has an invalid SHA-512 hash." }));
+        return;
+    }
     if !is_safe_installer_name(&manifest.path) {
         emit_status(
             app,
@@ -538,24 +563,12 @@ fn run_update_flow(app: &AppHandle, inner: &Arc<Mutex<UpdaterInner>>, channel: &
     let part = dest.with_extension("part");
     let url = format!("{}{}", base, manifest.path);
 
-    // Already downloaded and verified this version earlier in this session:
-    // keep the ready installer instead of fetching it again on every check.
-    let ready_this_session = dest.is_file()
-        && inner
-            .lock()
-            .map(|g| {
-                g.downloaded_version.as_deref() == Some(manifest.version.as_str())
-                    && g.downloaded_path.as_deref() == Some(dest.as_path())
-            })
-            .unwrap_or(false);
-    // Downloaded by an earlier launch: reuse it if it still matches the hash.
-    let cached_on_disk = !ready_this_session
-        && dest.is_file()
+    // Rehash cached installers on every check, including this session.
+    let cached_on_disk = dest.is_file()
         && sha512_hex(&dest)
             .map(|actual| actual.eq_ignore_ascii_case(expected_sha.trim()))
             .unwrap_or(false);
-    if !ready_this_session
-        && !cached_on_disk
+    if !cached_on_disk
         && !download_verified_installer(
             app,
             inner,
@@ -575,6 +588,7 @@ fn run_update_flow(app: &AppHandle, inner: &Arc<Mutex<UpdaterInner>>, channel: &
         let mut guard = inner.lock().unwrap();
         guard.downloaded_path = Some(dest.clone());
         guard.downloaded_version = Some(manifest.version.clone());
+        guard.downloaded_sha512 = Some(expected_sha);
         guard.queued_install
     };
     emit_status(
@@ -692,14 +706,19 @@ fn build_agent() -> Result<ureq::Agent, String> {
 }
 
 #[cfg(windows)]
-fn fetch_manifest(agent: &ureq::Agent, url: &str) -> Result<Manifest, String> {
-    let text = agent
+fn fetch_manifest(agent: &ureq::Agent, url: &str, public_key_b64: &str) -> Result<Manifest, String> {
+    use std::io::Read;
+    let response = agent
         .get(url)
         .call()
-        .map_err(|e| format!("Could not reach the update server: {e}"))?
-        .into_string()
+        .map_err(|e| format!("Could not reach the update server: {e}"))?;
+    let mut bytes = Vec::new();
+    response
+        .into_reader()
+        .take(16 * 1024 + 1)
+        .read_to_end(&mut bytes)
         .map_err(|e| format!("Could not read the update manifest: {e}"))?;
-    parse_manifest(&text).ok_or_else(|| "Update manifest was malformed.".to_string())
+    parse_signed_manifest(&bytes, public_key_b64)
 }
 
 #[cfg(windows)]
@@ -767,33 +786,38 @@ fn sha512_hex(path: &std::path::Path) -> Result<String, String> {
 }
 
 // ---------------------------------------------------------------------------
-// Silent install + relaunch
+// Passive install (progress window only) + relaunch
 // ---------------------------------------------------------------------------
 
 #[cfg(windows)]
 fn do_install(app: &AppHandle, inner: &Arc<Mutex<UpdaterInner>>) -> Result<(), String> {
     use std::os::windows::process::CommandExt;
 
-    let installer = {
-        inner
-            .lock()
-            .ok()
-            .and_then(|guard| guard.downloaded_path.clone())
-    };
-    let Some(installer) = installer else {
+    let ready = inner.lock().ok().and_then(|guard| {
+        Some((guard.downloaded_path.clone()?, guard.downloaded_sha512.clone()?))
+    });
+    let Some((installer, expected_sha)) = ready else {
         return Err("not_ready".into());
     };
-    if !installer.exists() {
+    if !installer.is_file() {
         return Err("not_ready".into());
+    }
+    let actual_sha = sha512_hex(&installer).map_err(|e| format!("Could not verify cached update: {e}"))?;
+    if !actual_sha.eq_ignore_ascii_case(&expected_sha) {
+        let _ = std::fs::remove_file(&installer);
+        return Err("Cached update failed publisher hash verification and was discarded.".into());
     }
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
 
+    // `/P /UPDATE` is Tauri's own updater mode: the installer skips its
+    // Welcome/Ready pages and shows only its Updating progress window, then
+    // closes; `/UPDATE` keeps shortcuts and the sign-in setting as they are.
     // A .bat carries the (possibly space-containing) installer + exe paths as
     // literal quoted strings, sidestepping cmd /C argument-quoting pitfalls.
     // `ping` (not `timeout`) is the delay: `timeout` errors without a console,
     // and this helper runs detached with no console.
     let script = format!(
-        "@echo off\r\nping 127.0.0.1 -n 3 >nul\r\n\"{installer}\" /S\r\nping 127.0.0.1 -n 2 >nul\r\nstart \"\" \"{exe}\"\r\n",
+        "@echo off\r\nping 127.0.0.1 -n 3 >nul\r\n\"{installer}\" /P /UPDATE\r\nping 127.0.0.1 -n 2 >nul\r\nstart \"\" \"{exe}\"\r\n",
         installer = installer.display(),
         exe = exe.display(),
     );
@@ -856,6 +880,28 @@ mod tests {
         assert_eq!(manifest.version, "1.8.2-dev.664");
         assert_eq!(manifest.path, "CatRealm-Sushi_1.8.2-dev.664_x64-setup.exe");
         assert_eq!(manifest.sha512.as_deref(), Some("abc123"));
+    }
+
+    #[test]
+    fn signed_manifest_rejects_tampering_missing_signature_and_wrong_key() {
+        use base64::{engine::general_purpose::STANDARD, Engine as _};
+        use ring::signature::{Ed25519KeyPair, KeyPair};
+
+        let signer = Ed25519KeyPair::from_seed_unchecked(&[7u8; 32]).unwrap();
+        let public_key = STANDARD.encode(signer.public_key().as_ref());
+        let body = b"version: 2.0.0\r\npath: CatRealm-Sushi_2.0.0_x64-setup.exe\r\nsha512: abc123\r\n";
+        let signed = format!(
+            "{}signature: {}\n",
+            std::str::from_utf8(body).unwrap(),
+            STANDARD.encode(signer.sign(body).as_ref())
+        );
+        assert_eq!(parse_signed_manifest(signed.as_bytes(), &public_key).unwrap().version, "2.0.0");
+        let tampered = signed.replace("2.0.0", "2.0.1");
+        assert!(parse_signed_manifest(tampered.as_bytes(), &public_key).is_err());
+        assert!(parse_signed_manifest(body, &public_key).is_err());
+        assert!(parse_signed_manifest(signed.as_bytes(), "").is_err());
+        let other = Ed25519KeyPair::from_seed_unchecked(&[8u8; 32]).unwrap();
+        assert!(parse_signed_manifest(signed.as_bytes(), &STANDARD.encode(other.public_key().as_ref())).is_err());
     }
 
     #[test]

@@ -8,12 +8,19 @@ import type { GCSet, GCGet } from './gcHelpers';
 export type GCConversationSlice = {
   groups: GroupChatSummary[];
   activeGroupId: string | null;
+  /**
+   * True only while the Group Chats view is on screen. activeGroupId alone is
+   * not enough: loadGroups pre-selects the first group, so it stays "active"
+   * while you are in DMs or a realm.
+   */
+  groupViewOpen: boolean;
   groupDetailsById: Record<string, GroupChatDetail>;
   groupKeysById: Record<string, GroupChatKeyVersion[]>;
   loading: boolean;
   error: string | null;
   loadGroups: () => Promise<void>;
   selectGroup: (groupId: string | null) => void;
+  setGroupViewOpen: (open: boolean) => void;
   loadGroupDetail: (groupId: string) => Promise<void>;
   loadGroupKeys: (groupId: string) => Promise<void>;
   createGroup: (name: string, memberIds: string[], retentionDays?: number) => Promise<string | null>;
@@ -31,7 +38,7 @@ export type GCConversationSlice = {
 
 export function createGCConversationSlice(set: GCSet, get: GCGet): GCConversationSlice {
   return {
-    groups: [], activeGroupId: null, groupDetailsById: {}, groupKeysById: {}, loading: false, error: null,
+    groups: [], activeGroupId: null, groupViewOpen: false, groupDetailsById: {}, groupKeysById: {}, loading: false, error: null,
     loadGroups: async () => {
       try {
         set({ loading: true, error: null });
@@ -41,6 +48,7 @@ export function createGCConversationSlice(set: GCSet, get: GCGet): GCConversatio
       } catch (err) { set({ loading: false, error: apiErrorMessage(err, 'Failed to load group chats') }); }
     },
     selectGroup: (groupId) => set({ activeGroupId: groupId }),
+    setGroupViewOpen: (open) => set({ groupViewOpen: open }),
     loadGroupDetail: async (groupId) => {
       if (!groupId) return;
       try {

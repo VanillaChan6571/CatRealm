@@ -125,6 +125,7 @@ export function isTrustedEmbedHostUrl(url: string): boolean {
 
 type ExpressionManifestItem = {
   name: string;
+  aliases?: string[];
   file_url: string;
   absolute_url?: string;
   variants?: Record<string, string>;
@@ -229,6 +230,36 @@ function resolveExpressionAssetUrl(item: ExpressionManifestItem, serverOrigin: s
   return allowedRealmAssetUrl(`${serverOrigin}${item.file_url}`);
 }
 
+function addExpressionAssets(
+  lookup: CompactExpressionLookup,
+  items: ExpressionManifestItem[],
+  kind: 'emote' | 'sticker',
+  origin: string,
+  preferredSize: number,
+): void {
+  const resolved: Array<{ item: ExpressionManifestItem; name: string; url: string }> = [];
+  for (const item of items) {
+    const name = normalizeExpressionName(item.name);
+    if (!name) continue;
+    const url = resolveExpressionAssetUrl(item, origin, preferredSize);
+    if (url) resolved.push({ item, name, url });
+  }
+
+  const add = (name: string, url: string) => {
+    const existing = lookup.get(name) ?? {};
+    if (!existing[kind]) lookup.set(name, { ...existing, [kind]: url });
+  };
+  // Canonical names take priority if a Realm ever returns a conflicting alias.
+  for (const entry of resolved) add(entry.name, entry.url);
+  for (const entry of resolved) {
+    for (const alias of Array.isArray(entry.item.aliases) ? entry.item.aliases : []) {
+      if (typeof alias !== 'string') continue;
+      const name = normalizeExpressionName(alias);
+      if (name) add(name, entry.url);
+    }
+  }
+}
+
 export async function loadServerEmoteLookup(
   serverOrigin: string,
   neededNames: readonly string[] = [],
@@ -257,25 +288,8 @@ export async function loadServerEmoteLookup(
         ...(Array.isArray(payload.stickers) ? payload.stickers : []),
       ];
 
-      for (const item of emoteItems) {
-        const normalizedName = normalizeExpressionName(item.name);
-        if (!normalizedName) continue;
-        const assetUrl = resolveExpressionAssetUrl(item, serverOrigin, 64);
-        if (!assetUrl) continue;
-        const existing = lookup.get(normalizedName) ?? {};
-        if (!existing.emote) existing.emote = assetUrl;
-        lookup.set(normalizedName, existing);
-      }
-
-      for (const item of stickerItems) {
-        const normalizedName = normalizeExpressionName(item.name);
-        if (!normalizedName) continue;
-        const assetUrl = resolveExpressionAssetUrl(item, serverOrigin, 320);
-        if (!assetUrl) continue;
-        const existing = lookup.get(normalizedName) ?? {};
-        if (!existing.sticker) existing.sticker = assetUrl;
-        lookup.set(normalizedName, existing);
-      }
+      addExpressionAssets(lookup, emoteItems, 'emote', serverOrigin, 64);
+      addExpressionAssets(lookup, stickerItems, 'sticker', serverOrigin, 320);
 
       emoteLookupCache.set(serverOrigin, lookup);
       return lookup;
@@ -327,25 +341,8 @@ export async function loadPersonalExpressionLookup(
         ...(Array.isArray(payload.stickers) ? payload.stickers : []),
       ];
 
-      for (const item of emoteItems) {
-        const normalizedName = normalizeExpressionName(item.name);
-        if (!normalizedName) continue;
-        const assetUrl = resolveExpressionAssetUrl(item, origin, 64);
-        if (!assetUrl) continue;
-        const existing = lookup.get(normalizedName) ?? {};
-        if (!existing.emote) existing.emote = assetUrl;
-        lookup.set(normalizedName, existing);
-      }
-
-      for (const item of stickerItems) {
-        const normalizedName = normalizeExpressionName(item.name);
-        if (!normalizedName) continue;
-        const assetUrl = resolveExpressionAssetUrl(item, origin, 320);
-        if (!assetUrl) continue;
-        const existing = lookup.get(normalizedName) ?? {};
-        if (!existing.sticker) existing.sticker = assetUrl;
-        lookup.set(normalizedName, existing);
-      }
+      addExpressionAssets(lookup, emoteItems, 'emote', origin, 64);
+      addExpressionAssets(lookup, stickerItems, 'sticker', origin, 320);
 
       personalLookupCache.set(key, lookup);
       return lookup;

@@ -4,8 +4,8 @@ import { acceptInvite } from '@/lib/serverDirectory';
 import { useOpenServer } from './useOpenServer';
 
 /**
- * Join a realm (accepting its invite first when there is one, as desktop
- * does), add it to the synced list, then open it.
+ * Resolve the Realm URL, then join with the invite code so the Realm can
+ * validate and consume it after a successful join.
  */
 export function useJoinServer() {
   const openServer = useOpenServer();

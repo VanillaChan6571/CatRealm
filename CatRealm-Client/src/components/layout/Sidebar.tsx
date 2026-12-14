@@ -37,6 +37,10 @@ import { useViewedPermissions } from '../../hooks/useViewedPermissions';
 import { markChannelRead } from '../../hooks/useMarkChannelReadWhileOpen';
 import { usePinnedStore, pinKey, type PinnedItem } from '../../stores/pinnedStore';
 import { DesktopUpdateBanner } from '../ui/DesktopUpdateBanner';
+import { TrackerCountBadge } from '../workitems/TrackerCountBadge';
+import { useTrackerBadgeStore } from '../../stores/trackerBadgeStore';
+import { categoryHeaderColor, colorOverrideCss } from '../../lib/categoryColors';
+import { useSidebarLayoutStore } from '../../stores/sidebarLayoutStore';
 
 function arrayFromRecord<T>(record: Record<string, T[]>, key: string): T[] {
   const value = record[key];
@@ -63,11 +67,28 @@ export function Sidebar({ showFooter = true }: { showFooter?: boolean }) {
   const serverInfo = useAuthStore((s) => s.serverInfo);
   const serverUrl = useAuthStore((s) => s.serverUrl);
   const user = useAuthStore((s) => s.user);
+  const authToken = useAuthStore((s) => s.token);
   const activeServerUrl = useServerStore((s) => s.activeServerUrl);
+  const activeRealmToken = useServerStore((s) => s.servers.find((server) => server.url === s.activeServerUrl)?.token ?? null);
   const channels = useViewedChannels();
   const viewed = useViewedPermissions();
   const { activeChannelId, setActiveChannel, prefsByChannel, setChannelPrefs, duplicateChannel, unreadByChannel, mentionByChannel, categories, refreshCategoriesIfStale, reorderChannels, reorderCategories, moveChannelCategory } = useChannelStore();
   const { threadsByChannel, fetchThreads, setActiveThread, activeThreadId } = useThreadStore();
+  // Tracker badges: counts belong to one realm, refreshed when it or its trackers change.
+  const badgeRealmUrl = user?.accountType === 'central' ? activeServerUrl : serverUrl || null;
+  const badgeAccountKey = user ? `${user.accountType}:${user.id}` : null;
+  const badgeToken = user?.accountType === 'central' ? activeRealmToken : authToken;
+  const trackerBadgeRealmUrl = useTrackerBadgeStore((s) => s.realmUrl);
+  const trackerBadgeAccountKey = useTrackerBadgeStore((s) => s.accountKey);
+  const trackerBadgeCounts = useTrackerBadgeStore((s) => s.counts);
+  const trackerChannelKey = channels.filter((channel) => channel.type === 'tracker').map((channel) => channel.id).join(',');
+  useEffect(() => {
+    useTrackerBadgeStore.getState().refresh(trackerChannelKey && badgeAccountKey && badgeToken ? badgeRealmUrl : null);
+  }, [badgeRealmUrl, badgeAccountKey, badgeToken, trackerChannelKey]);
+  const trackerBadgeCount = (channelId: string) => (
+    trackerBadgeRealmUrl === badgeRealmUrl && trackerBadgeAccountKey === badgeAccountKey
+      ? trackerBadgeCounts[channelId] ?? 0 : 0
+  );
   const botDmConversations = useBotStore((s) => s.conversations);
   const botDmsOpen = useBotStore((s) => s.botDmsOpen);
   const openBotDms = useBotStore((s) => s.openBotDms);
@@ -109,6 +130,10 @@ export function Sidebar({ showFooter = true }: { showFooter?: boolean }) {
     return channel.name;
   };
   const pinnedItems = usePinnedStore((s) => s.pinnedItems);
+  const collapsedCategories = useSidebarLayoutStore((s) => s.collapsedCategories);
+  const categoryPins = useSidebarLayoutStore((s) => s.categoryPins);
+  const toggleCollapsed = useSidebarLayoutStore((s) => s.toggleCollapsed);
+  const openPinOptions = useSidebarLayoutStore((s) => s.openPinOptions);
   const requestTogglePin = usePinnedStore((s) => s.requestTogglePin);
   // Build a taskbar pin payload for a channel, snapshotting its server's name/icon so
   // the chip renders even when the user is on another server or home.
@@ -133,6 +158,26 @@ export function Sidebar({ showFooter = true }: { showFooter?: boolean }) {
   };
   const channelPinKey = (channel: Channel): string =>
     pinKey({ type: 'channel', serverUrl: activeServerUrl ?? serverUrl ?? '', channelId: channel.id } as PinnedItem);
+  // Folded categories and category pins are kept per realm and synced for Central accounts.
+  const layoutRealm = activeServerUrl ?? serverUrl ?? '';
+  const isFolded = (categoryKey: string) => !!collapsedCategories[`${layoutRealm}|${categoryKey}`];
+  const isCategoryPinned = (channel: Channel) => !!categoryPins[`${layoutRealm}|${channel.id}`];
+  const isTaskbarPinned = (channel: Channel) => pinnedItems.some((p) => pinKey(p) === channelPinKey(channel));
+  // A folded category still shows its pinned channels and the one you're in.
+  const isRowFolded = (channel: Channel) => {
+    const key = channel.category_id ?? 'uncat';
+    return isFolded(isServerRulesChannel(channel) ? 'rules' : key) && !isCategoryPinned(channel) && channel.id !== activeChannelId;
+  };
+  // Plain clicks ask Mewna how to pin; Shift-click keeps the quick taskbar toggle.
+  const pinChannel = (channel: Channel, quick: boolean) => {
+    const item = buildChannelPinItem(channel);
+    if (!item) return;
+    if (quick) {
+      requestTogglePin(item, true);
+      return;
+    }
+    openPinOptions({ serverUrl: layoutRealm, channelId: channel.id, channelName: getChannelDisplayName(channel), taskbarItem: item });
+  };
   const setPeerVolume = useVoiceStore((s) => s.setPeerVolume);
   const blockedUsers = useBlockedUsersStore((s) => s.blockedUsers);
   const activeDMCall = useCallStore((s) => s.activeDMCall);
@@ -144,7 +189,6 @@ export function Sidebar({ showFooter = true }: { showFooter?: boolean }) {
   const theaterSidePanelRetracted = useUIStore((s) => s.theaterSidePanelRetracted);
   const theaterSidePanelTab = useUIStore((s) => s.theaterSidePanelTab);
   const incomingRequests = useFriendStore((s) => s.incoming);
-  const canManageServerSettings = !viewed.isRoleView && hasPermission(viewed.permissions, PERMISSIONS.MANAGE_SERVER);
   const canManageChannels = !viewed.isRoleView && hasPermission(viewed.permissions, PERMISSIONS.MANAGE_CHANNELS);
   const avatarBase = user?.accountType === 'central' ? AUTH_BASE : serverUrl;
   const serverBanner = serverInfo?.serverBanner
@@ -256,6 +300,7 @@ export function Sidebar({ showFooter = true }: { showFooter?: boolean }) {
 
   return (
     <div
+      data-glass-pane
       className="w-full md:w-60 bg-bg-sidebar flex flex-col h-full shrink-0"
       data-debug-name="Sidebar"
       data-debug-file="src/components/layout/Sidebar.tsx"
@@ -276,31 +321,28 @@ export function Sidebar({ showFooter = true }: { showFooter?: boolean }) {
             <div className="absolute inset-0 bg-black/45" />
           </>
         )}
-        {canManageServerSettings ? (
-          <button
-            type="button"
-            onClick={() => openModal('adminSettings')}
-            className="font-semibold text-text-primary truncate text-left w-full hover:text-text-secondary transition-colors relative z-10"
-            title="Realm Settings"
-          >
-            {serverInfo?.name || 'CatRealm'}
-          </button>
-        ) : (
-          <h2 className="font-semibold text-text-primary truncate relative z-10">
-            {serverInfo?.name || 'CatRealm'}
-          </h2>
-        )}
+        <button
+          type="button"
+          onClick={() => openModal('adminSettings')}
+          className="font-semibold text-text-primary truncate text-left w-full hover:text-text-secondary transition-colors relative z-10"
+          title="Realm Settings"
+        >
+          {serverInfo?.name || 'CatRealm'}
+        </button>
       </div>
 
       {/* Channels */}
       <div
         className="flex-1 overflow-y-auto px-2 py-2"
+        // App tour anchor, local-account layout only (it draws its own footer).
+        data-tour={showFooter ? 'realm-channels' : undefined}
         data-debug-name="Sidebar Channel List"
         data-debug-file="src/components/layout/Sidebar.tsx"
         onContextMenu={(e) => {
           if (!canManageChannels) return;
           if ((e.target as HTMLElement).closest('button')) return;
           e.preventDefault();
+          setCategoryMenu(null);
           setContextMenu({ channel: null, x: e.clientX, y: e.clientY });
         }}
       >
@@ -358,8 +400,8 @@ export function Sidebar({ showFooter = true }: { showFooter?: boolean }) {
             ? renderCategoryGroup(null, 'Uncategorized', uncategorized)
             : null;
         })()}
-        {categories.map((cat) => (
-          renderCategoryGroup(cat, cat.name, channels.filter((c) => c.category_id === cat.id && !isServerRulesChannel(c)))
+        {categories.map((cat, index) => (
+          renderCategoryGroup(cat, cat.name, channels.filter((c) => c.category_id === cat.id && !isServerRulesChannel(c)), undefined, index)
         ))}
       </div>
 
@@ -523,6 +565,7 @@ export function Sidebar({ showFooter = true }: { showFooter?: boolean }) {
               }}
               className="flex-1 min-w-0 text-left rounded px-1 -mx-1 hover:bg-bg-hover/60 transition-colors"
               title="Profile (right-click for server info)"
+              data-tour="realm-profile"
             >
               <p className="text-sm text-text-primary font-medium truncate">
                 <span
@@ -645,14 +688,11 @@ export function Sidebar({ showFooter = true }: { showFooter?: boolean }) {
             <button
               className="w-full text-left px-3 py-1.5 text-text-secondary hover:bg-bg-hover/50"
               onClick={(e) => {
-                const item = buildChannelPinItem(contextMenu.channel!);
-                if (item) requestTogglePin(item, e.shiftKey);
+                pinChannel(contextMenu.channel!, e.shiftKey);
                 setContextMenu(null);
               }}
             >
-              {pinnedItems.some((p) => pinKey(p) === channelPinKey(contextMenu.channel!))
-                ? 'Unpin from Taskbar'
-                : 'Pin to Taskbar'}
+              Pin Options…
             </button>
           )}
           {contextMenu.channel && canManageChannels && (
@@ -702,6 +742,16 @@ export function Sidebar({ showFooter = true }: { showFooter?: boolean }) {
           className="fixed z-[9999] bg-bg-elevated border border-border rounded shadow-lg text-sm py-1 w-44 max-w-[calc(100vw-2rem)] max-h-[calc(100vh-1rem)] overflow-y-auto"
           style={{ left: categoryMenu.x, top: categoryMenu.y }}
         >
+          <button
+            className="w-full text-left px-3 py-1.5 text-text-secondary hover:bg-bg-hover/50"
+            onClick={() => {
+              openModal('createChannel', { categoryId: categoryMenu.category.id });
+              setCategoryMenu(null);
+            }}
+          >
+            Create Channel
+          </button>
+          <div className="my-1 border-t border-border" />
           <button
             className="w-full text-left px-3 py-1.5 text-text-secondary hover:bg-bg-hover/50"
             onClick={() => {
@@ -978,8 +1028,10 @@ export function Sidebar({ showFooter = true }: { showFooter?: boolean }) {
     </div>
   );
 
-  function renderCategoryGroup(category: Category | null, label: string, catChannels: Channel[], groupKey?: string) {
+  function renderCategoryGroup(category: Category | null, label: string, catChannels: Channel[], groupKey?: string, colorIndex = 0) {
     const categoryKey = groupKey ?? category?.id ?? 'uncat';
+    // Real categories take their theme colour (or the staff override); System and Uncategorized stay muted.
+    const headerColor = category ? categoryHeaderColor(category.color, colorIndex) : undefined;
     return (
       <div
         key={categoryKey}
@@ -1013,9 +1065,10 @@ export function Sidebar({ showFooter = true }: { showFooter?: boolean }) {
         }}
       >
         <div
-          className={`text-xs font-semibold uppercase px-2 mb-1 cursor-grab ${
-            dragOverCategoryId === categoryKey ? 'text-accent' : 'text-text-muted'
+          className={`text-xs font-semibold uppercase px-2 mb-1 cursor-pointer select-none rounded hover:brightness-125 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent ${
+            dragOverCategoryId === categoryKey ? 'text-accent' : headerColor ? '' : 'text-text-muted'
           }`}
+          style={headerColor && dragOverCategoryId !== categoryKey ? { color: headerColor } : undefined}
           draggable={canManageChannels && !!category}
           onDragStart={() => {
             if (!canManageChannels) return;
@@ -1048,10 +1101,27 @@ export function Sidebar({ showFooter = true }: { showFooter?: boolean }) {
             if (!canManageChannels) return;
             if (!category) return;
             e.preventDefault();
+            // Keep the channel list's own "Create…" menu from opening too.
+            e.stopPropagation();
+            setContextMenu(null);
             setCategoryMenu({ category, x: e.clientX, y: e.clientY });
           }}
           title={category ? 'Drag to reorder category' : undefined}
+          role="button"
+          tabIndex={0}
+          aria-expanded={!isFolded(categoryKey)}
+          onClick={() => toggleCollapsed(layoutRealm, categoryKey)}
+          onKeyDown={(e) => {
+            if (e.key === 'Enter' || e.key === ' ') {
+              e.preventDefault();
+              toggleCollapsed(layoutRealm, categoryKey);
+            }
+          }}
         >
+          <ChevronDown
+            className={`mr-0.5 inline h-3 w-3 align-[-1px] transition-transform ${isFolded(categoryKey) ? '-rotate-90' : ''}`}
+            aria-hidden="true"
+          />
           {label}
           {dragOverCategoryId === categoryKey && (
             <span className="ml-2 text-[10px] text-accent">Drop to move</span>
@@ -1067,7 +1137,7 @@ export function Sidebar({ showFooter = true }: { showFooter?: boolean }) {
             </div>
           </>
         )}
-        {catChannels.map((channel, index) => (
+        {catChannels.map((channel, index) => (isRowFolded(channel) ? null : (
           <div key={channel.id}>
             {dragOverTarget && dragOverTarget.categoryKey === categoryKey && dragOverTarget.index === index && (
               <div className="drop-line" />
@@ -1087,6 +1157,8 @@ export function Sidebar({ showFooter = true }: { showFooter?: boolean }) {
               }}
               onContextMenu={(e) => {
                 e.preventDefault();
+                e.stopPropagation();
+                setCategoryMenu(null);
                 setContextMenu({ channel, x: e.clientX, y: e.clientY });
               }}
               onDragOver={(e) => {
@@ -1166,7 +1238,7 @@ export function Sidebar({ showFooter = true }: { showFooter?: boolean }) {
                     : 'text-text-secondary hover:bg-bg-hover/50 hover:text-text-primary'
               }`}
             >
-              <span className="text-text-muted">
+              <span className={colorOverrideCss(channel.color) ? '' : 'text-text-muted'} style={colorOverrideCss(channel.color) ? { color: colorOverrideCss(channel.color)! } : undefined}>
                 {channel.type === 'voice'
                   ? <AudioListeningIcon className="h-4 w-4" />
                   : channel.type === 'media'
@@ -1185,29 +1257,30 @@ export function Sidebar({ showFooter = true }: { showFooter?: boolean }) {
                             ? <ShieldCheck className="h-4 w-4" />
                             : <Hash className="h-4 w-4" />}
               </span>
-              <span className="truncate">{getChannelDisplayName(channel)}</span>
+              <span className="truncate" style={colorOverrideCss(channel.color) ? { color: colorOverrideCss(channel.color)! } : undefined}>{getChannelDisplayName(channel)}</span>
               <span
                 role="button"
                 tabIndex={0}
                 onClick={(e) => {
                   e.stopPropagation();
-                  const item = buildChannelPinItem(channel);
-                  if (item) requestTogglePin(item, e.shiftKey);
+                  pinChannel(channel, e.shiftKey);
                 }}
                 onKeyDown={(e) => {
                   if (e.key === 'Enter' || e.key === ' ') {
                     e.preventDefault();
                     e.stopPropagation();
-                    const item = buildChannelPinItem(channel);
-                    if (item) requestTogglePin(item, e.shiftKey);
+                    pinChannel(channel, e.shiftKey);
                   }
                 }}
                 className={`shrink-0 transition-opacity hover:text-text-primary ${
-                  pinnedItems.some((p) => pinKey(p) === channelPinKey(channel))
+                  isTaskbarPinned(channel) || isCategoryPinned(channel)
                     ? 'text-accent opacity-100'
                     : 'text-text-muted opacity-0 group-hover:opacity-100'
                 }`}
-                title={pinnedItems.some((p) => pinKey(p) === channelPinKey(channel)) ? 'Unpin from taskbar (Shift to skip confirmation)' : 'Pin to taskbar (Shift to skip confirmation)'}
+                title={[
+                  isTaskbarPinned(channel) ? 'Pinned to taskbar' : null,
+                  isCategoryPinned(channel) ? 'Pinned to category' : null,
+                ].filter(Boolean).join(' · ') || 'Pin options (Shift-click to pin to the taskbar)'}
               >
                 <Pin className="h-3.5 w-3.5" />
               </span>
@@ -1321,6 +1394,9 @@ export function Sidebar({ showFooter = true }: { showFooter?: boolean }) {
                 <span title="Muted">
                   <BellOff className="h-3.5 w-3.5 text-text-muted" />
                 </span>
+              )}
+              {channel.type === 'tracker' && (
+                <TrackerCountBadge count={trackerBadgeCount(channel.id)} className="ml-2" />
               )}
               {mentionByChannel[channel.id] > 0 ? (
                 <span className="ml-2 bg-danger text-white text-[10px] px-1.5 py-0.5 rounded-full">
@@ -1466,7 +1542,7 @@ export function Sidebar({ showFooter = true }: { showFooter?: boolean }) {
               />
             ))}
           </div>
-        ))}
+        )))}
         {dragOverTarget && dragOverTarget.categoryKey === categoryKey && dragOverTarget.index === catChannels.length && (
           <div className="drop-line" />
         )}

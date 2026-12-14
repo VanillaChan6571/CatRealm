@@ -4,7 +4,7 @@ import { authApi } from '../../lib/authApi';
 import { useAuthStore } from '../../stores/authStore';
 import type { DMConversation, DMMessage, DMReaction } from '../../types';
 import { saveMessage, saveConversation } from '../persistence/dmStorage';
-import { getConversationSecretForSend, fetchDMKeyManifest } from '../crypto/dmKeyStore';
+import { activeDMSuite, getConversationSecretForSend, fetchDMKeyManifest } from '../crypto/dmKeyStore';
 import { encryptDMV2 } from '../crypto/dmCrypto';
 import { encryptDmAttachment } from '../crypto/dmAttachmentCrypto';
 import { encryptNotificationPreviewForDevice } from '../crypto/notificationPreviewCrypto';
@@ -18,6 +18,7 @@ import { getAuthHeader } from '../dm/dmHelpers';
 import { showUploadQuotaModal, uploadBytesHeader } from '../../lib/uploadQuota';
 import { buildSafetyMessageMetadata } from '../../lib/safetyMetadata';
 import { decodeToken } from '../../utils/token';
+import { getLocalDeviceId } from '../../lib/deviceIdentity';
 
 function formatNotificationSenderName(user: { username?: string | null; displayName?: string | null }) {
   const username = (user.username ?? '').trim();
@@ -68,19 +69,39 @@ export function createDMOperationsSlice(set: DMSet, get: DMGet): DMOperationsSli
       try {
         const provisioned = await getConversationSecretForSend(conversation.id);
         requireCurrentAccount();
-        if (!provisioned) throw new Error('Secure messaging is not ready. Both participants need an approved device before sending.');
+        if (!provisioned) throw new Error('This new DM is waiting for both participants to have approved V3-ready devices.');
         const encryptedPayload = await encryptDMV2(hasText ? text : '', provisioned.secret, conversation.id, provisioned.keyVersion);
 
         const manifest = await fetchDMKeyManifest(conversation.id);
         requireCurrentAccount();
         if (hasAttachment && manifest.attachmentEncryptionV1Enabled !== true) {
-          throw new Error('Encrypted DM attachments are not enabled yet. Your file was not uploaded.');
+          throw new Error('Encrypted DM attachments are unavailable. No file was uploaded; you can still send text.');
         }
         const encryptAttachments = hasAttachment;
-        if (encryptAttachments && manifest.devices.some((device) => device.dmTrustState === 'trusted' && device.dmPublicKey && !device.dmAttachmentE2eeV1)) {
-          throw new Error('A trusted device in this DM needs an update before encrypted files can be sent.');
+        if (encryptAttachments) {
+          const activeKeyVersion = manifest.activeKeyVersion;
+          if (activeKeyVersion == null || activeKeyVersion !== provisioned.keyVersion) {
+            throw new Error('Conversation keys changed. Refresh keys before sending encrypted files.');
+          }
+          const holders = manifest.devices.filter((device) => device.dmTrustState === 'trusted'
+            && device.dmPublicKey && device.hasWrappedKeyVersions?.includes(activeKeyVersion));
+          const participantIds = new Set([user.id, otherUserId]);
+          const sendingDeviceId = getLocalDeviceId();
+          const sendingDevice = holders.find((device) => device.id === sendingDeviceId && device.userId === user.id);
+          if (!sendingDevice
+              || !holders.some((device) => device.userId === otherUserId)
+              || holders.some((device) => !participantIds.has(device.userId))) {
+            throw new Error('Both participants and this device need the active DM key before encrypted files can be sent.');
+          }
+          if (!sendingDevice.dmAttachmentE2eeV1) {
+            throw new Error('This device needs a CatRealm update before sending encrypted files.');
+          }
+          if (!holders.some((device) => device.userId === otherUserId && device.dmAttachmentE2eeV1)) {
+            throw new Error('The other participant needs an updated trusted device before encrypted files can be sent.');
+          }
         }
-        const previewTargets = manifest.devices.filter((device) =>
+        const previewTargets = manifest.devices.filter((device) => activeDMSuite(manifest) !== 'v3'
+          &&
           device.userId === otherUserId && device.dmTrustState === 'trusted' && device.pushCapable && device.notificationPublicKey
         );
         // Replies carry a [[crdmctx:…]] envelope; previews show only the reply's own text.

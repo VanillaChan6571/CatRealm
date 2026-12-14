@@ -80,6 +80,17 @@ describe('radioCache', () => {
     expect([...stores.get(RADIO_CACHE_NAME)!.keys()]).toEqual([TRACK]);
   });
 
+  it('keeps every station\'s saved track and drops only stale ones', async () => {
+    const stores = installFakeCaches();
+    vi.stubGlobal('fetch', vi.fn(async () => audioResponse()));
+    const WINTER = 'https://auth.example/radio/Winter.mp3';
+
+    await saveRadioTrack(OLD_TRACK, [TRACK, WINTER]);
+    await saveRadioTrack(TRACK, [TRACK, WINTER]);
+    await saveRadioTrack(WINTER, [TRACK, WINTER]);
+    expect([...stores.get(RADIO_CACHE_NAME)!.keys()].sort()).toEqual([TRACK, WINTER].sort());
+  });
+
   it('falls back to streaming when the save fails', async () => {
     installFakeCaches();
     vi.stubGlobal('fetch', vi.fn(async () => { throw new Error('QuotaExceededError'); }));

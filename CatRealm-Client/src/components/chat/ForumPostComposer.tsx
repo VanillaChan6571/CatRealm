@@ -70,7 +70,8 @@ export function ForumPostComposer({ channelId, onDone, onCancel }: Props) {
       if (coverFile) {
         const form = new FormData();
         form.append('file', coverFile);
-        const res = await api.post<{ url: string }>('/api/uploads/chat', form, {
+        form.append('channelId', channelId);
+        const res = await api.post<{ url: string }>(`/api/uploads/chat?channelId=${encodeURIComponent(channelId)}`, form, {
           headers: { 'Content-Type': 'multipart/form-data' },
         });
         coverImageUrl = res.data.url;
@@ -83,7 +84,8 @@ export function ForumPostComposer({ channelId, onDone, onCancel }: Props) {
           attachPreviews.map(async ({ file }) => {
             const form = new FormData();
             form.append('file', file);
-            const res = await api.post<{ url: string }>('/api/uploads/chat', form, {
+            form.append('channelId', channelId);
+            const res = await api.post<{ url: string }>(`/api/uploads/chat?channelId=${encodeURIComponent(channelId)}`, form, {
               headers: { 'Content-Type': 'multipart/form-data' },
             });
             return { url: res.data.url, mime: file.type || null, size: file.size || null };

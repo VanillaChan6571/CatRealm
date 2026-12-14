@@ -57,16 +57,11 @@ export async function lookupInvite(code: string): Promise<InviteInfo> {
   }
 }
 
-/** Accepts the invite on Central and returns the realm URL to join. */
+/** Resolve the Realm URL; the Realm validates and consumes the invite during join. */
 export async function acceptInvite(code: string, fallbackServerUrl?: string): Promise<string> {
-  try {
-    const res = await createAuthenticatedApi().post(`/api/invites/${encodeURIComponent(code)}/accept`);
-    const serverUrl = String(res.data?.serverUrl || fallbackServerUrl || '').trim();
-    if (!serverUrl) throw new Error('Invite accepted, but no server address was returned.');
-    return serverUrl;
-  } catch (error) {
-    throw inviteError(error, 'Could not accept that invite.');
-  }
+  const serverUrl = fallbackServerUrl?.trim() || (await lookupInvite(code)).serverUrl.trim();
+  if (!serverUrl) throw new Error('Invite has no server address.');
+  return serverUrl;
 }
 
 export async function fetchDiscovery(query?: string): Promise<DiscoveryEntry[]> {

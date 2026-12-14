@@ -40,7 +40,7 @@ jest.mock('expo-crypto', () => {
 
 import { File } from 'expo-file-system';
 import { createDecipheriv, hkdfSync } from 'node:crypto';
-import { encryptDmAttachment, decryptDmAttachment } from '../dmAttachmentCrypto';
+import { encryptDmAttachment, decryptDmAttachment, decryptDmAttachmentManifest, DM_ATTACHMENT_METADATA_PROBE_BYTES } from '../dmAttachmentCrypto';
 
 const secretBase64 = Buffer.alloc(32, 23).toString('base64');
 
@@ -65,6 +65,12 @@ test('mobile chunked crypto authenticates the file, context, and complete length
   decipher.setAuthTag(sealedMetadata.subarray(-16));
   const metadata = JSON.parse(Buffer.concat([decipher.update(sealedMetadata.subarray(0, -16)), decipher.final()]).toString());
   expect(metadata).toEqual({ name: 'photo.png', mime: 'image/png', size: bytes.length, chunks: 2 });
+  const prefix = ciphertext.slice(0, DM_ATTACHMENT_METADATA_PROBE_BYTES);
+  expect(decryptDmAttachmentManifest(prefix, secretBase64, 'conversation-1', encrypted.attachmentId, 7)).toEqual(metadata);
+  await expect(() => decryptDmAttachmentManifest(prefix, secretBase64, 'wrong-conversation', encrypted.attachmentId, 7)).toThrow();
+  const tamperedManifest = prefix.slice();
+  tamperedManifest[45] ^= 1;
+  expect(() => decryptDmAttachmentManifest(tamperedManifest, secretBase64, 'conversation-1', encrypted.attachmentId, 7)).toThrow();
   const plaintext = await decryptDmAttachment(encrypted.file, secretBase64, 'conversation-1', encrypted.attachmentId, 7);
   expect(plaintext.name).toBe('photo.png');
   expect(plaintext.mime).toBe('image/png');

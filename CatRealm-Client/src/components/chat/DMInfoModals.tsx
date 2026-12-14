@@ -6,6 +6,8 @@ type DMEncryptionInfoModalProps = {
   onClose: () => void;
   retentionDays: number;
   encryptionState?: DMEncryptionState;
+  suite?: 'v2' | 'v3' | null;
+  encryptionError?: string | null;
 };
 
 type DMRetentionSettingsModalProps = {
@@ -27,7 +29,7 @@ function formatRetentionLabel(retentionDays: number): string {
   return `${retentionDays} days`;
 }
 
-export function DMEncryptionInfoModal({ open, onClose, retentionDays, encryptionState }: DMEncryptionInfoModalProps) {
+export function DMEncryptionInfoModal({ open, onClose, retentionDays, encryptionState, suite, encryptionError }: DMEncryptionInfoModalProps) {
   if (!open) return null;
 
   return (
@@ -43,25 +45,27 @@ export function DMEncryptionInfoModal({ open, onClose, retentionDays, encryption
           <div>
             <h2 className="text-xl font-bold text-text-primary">Message Encryption</h2>
             <p className="text-sm text-text-muted">
-              {encryptionState === 'synced' ? 'New messages use end-to-end encryption'
-                : encryptionState === 'locked' ? 'V2 is active, but this device is waiting for its key'
-                  : encryptionState === 'pending' ? 'End-to-end encryption is not active yet'
+              {encryptionError ? 'Could not verify this conversation’s encryption status'
+                : encryptionState === 'synced' ? `New messages use ${suite === 'v3' ? 'V3 hybrid' : 'V2'} end-to-end encryption`
+                : encryptionState === 'locked' ? `${suite === 'v3' ? 'V3' : 'V2'} is active, but this device is waiting for its key`
+                  : encryptionState === 'pending' ? 'This DM will start with V3 when both users have ready devices'
                     : 'Checking this conversation’s encryption status'}
             </p>
           </div>
         </div>
 
-        <div className="p-6 space-y-4 text-text-secondary">
+        {encryptionError ? <div role="alert" className="p-6 text-red-300">{encryptionError}</div> : <div className="p-6 space-y-4 text-text-secondary">
           <div>
             <h3 className="font-semibold text-text-primary mb-2 flex items-center gap-2">
               <svg className="w-5 h-5 text-emerald-400" fill="currentColor" viewBox="0 0 20 20">
                 <path fillRule="evenodd" d="M16.707 5.293a1 1 0 010 1.414l-8 8a1 1 0 01-1.414 0l-4-4a1 1 0 011.414-1.414L8 12.586l7.293-7.293a1 1 0 011.414 0z" clipRule="evenodd" />
               </svg>
-              V2 Message Encryption
+              {suite === 'v3' ? 'V3 Message Encryption' : 'V2 Message Encryption'}
             </h3>
             <p className="text-sm leading-relaxed">
-              Messages sent after V2 activation are encrypted with <strong>AES-256-GCM</strong> on the sending device.
-              Only devices holding the V2 conversation key can decrypt those messages. New sends wait until both participants have a trusted device.
+              Messages are encrypted with <strong>AES-256-GCM</strong> on the sending device.
+              {suite === 'v3' ? ' V3 uses a fresh conversation key; earlier V2 messages remain readable with their historical key.'
+                : ' Only devices holding the V2 conversation key can decrypt them. New sends wait until both participants have a trusted device.'}
             </p>
           </div>
 
@@ -73,8 +77,13 @@ export function DMEncryptionInfoModal({ open, onClose, retentionDays, encryption
               Device Key Exchange
             </h3>
             <p className="text-sm leading-relaxed">
-              Each device holds a unique <strong>X25519</strong> key pair. When V2 activates, a conversation secret is
-              generated and wrapped individually for trusted devices using an ephemeral Diffie-Hellman exchange.
+              {suite === 'v3' ? <>
+                Each trusted device has <strong>X25519</strong> and <strong>ML-KEM-1024</strong> keys. A single wrapping key
+                derived from both protects the fresh V3 conversation secret for that device.
+              </> : <>
+                Each device holds a unique <strong>X25519</strong> key pair. When V2 activates, a conversation secret is
+                generated and wrapped individually for trusted devices using an ephemeral Diffie-Hellman exchange.
+              </>}
             </p>
           </div>
 
@@ -94,10 +103,11 @@ export function DMEncryptionInfoModal({ open, onClose, retentionDays, encryption
           <div className="bg-emerald-900/50 rounded-lg p-4 border border-emerald-600/50">
             <p className="text-xs text-emerald-200 leading-relaxed">
               <strong className="text-emerald-200">Security note:</strong> Older V1 DM text was deleted during the V2 cutover.
-              Legacy attachment files may still be readable by Central; check each file&apos;s protection before sharing sensitive content.
+              {suite === 'v3' && ' Earlier V2 history is not retroactively post-quantum protected.'}
+              {' '}Legacy attachment files may still be readable by Central; check each file&apos;s protection before sharing sensitive content.
             </p>
           </div>
-        </div>
+        </div>}
 
         <div className="p-4 border-t border-border flex justify-end">
           <button

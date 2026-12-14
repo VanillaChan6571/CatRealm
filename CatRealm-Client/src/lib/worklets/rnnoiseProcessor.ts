@@ -3,9 +3,11 @@
 // Maintains ring buffers to feed exact 480-sample frames to RNNoise and return
 // processed audio with the same latency. Passes through unmodified until ready.
 //
-// WASM export names (Emscripten minified):
-//   c = memory,  d = __wasm_call_ctors,  e = malloc,  f = free
-//   g = rnnoise_init,  h = rnnoise_create,  i = rnnoise_destroy
+// WASM export names (Emscripten minified, @jitsi/rnnoise-wasm 0.2.1; check
+// dist/rnnoise.js `Module["asm"]["x"]` lines before upgrading):
+//   c = memory,  d = __wasm_call_ctors,  e = rnnoise_init (not called: it
+//   leaves the model disabled),  f = rnnoise_create,  g = malloc,
+//   h = rnnoise_destroy,  i = free,
 //   j = rnnoise_process_frame(state, out*, in*): f32  (returns VAD prob)
 // WASM import names:
 //   a.a = _emscripten_resize_heap(size): i32
@@ -17,11 +19,8 @@ const RING  = FRAME * 16; // ring buffer size (must be power-of-2 multiple of FR
 interface Exports {
   c: WebAssembly.Memory;
   d: () => void;
-  e: (n: number) => number;
-  f: (p: number) => void;
-  g: () => void;
-  h: (model: number) => number;
-  i: (st: number) => void;
+  f: (model: number) => number;
+  g: (n: number) => number;
   j: (st: number, out: number, inp: number) => number;
 }
 
@@ -48,7 +47,15 @@ class RNNoiseProcessor extends AudioWorkletProcessor {
   constructor(opts?: AudioWorkletNodeOptions) {
     super(opts);
     const bin: ArrayBuffer | undefined = opts?.processorOptions?.wasmBinary;
-    if (bin) this.initWasm(bin).catch(() => {/* stay in pass-through */});
+    if (!bin) {
+      this.port.postMessage({ type: 'rnnoise-error', message: 'No RNNoise WASM binary' });
+      return;
+    }
+    this.initWasm(bin).then(
+      () => this.port.postMessage({ type: 'rnnoise-ready' }),
+      // Stay in pass-through, but say so instead of failing silently.
+      (err: unknown) => this.port.postMessage({ type: 'rnnoise-error', message: String(err) }),
+    );
   }
 
   private refreshViews() {
@@ -87,10 +94,11 @@ class RNNoiseProcessor extends AudioWorkletProcessor {
     this.refreshViews();
 
     exp.d(); // __wasm_call_ctors
-    exp.g(); // rnnoise_init
-    this.st     = exp.h(0);             // rnnoise_create(null model)
-    this.inPtr  = exp.e(FRAME * 4);     // malloc float[480]
-    this.outPtr = exp.e(FRAME * 4);     // malloc float[480]
+    this.st     = exp.f(0);             // rnnoise_create(null = built-in model)
+    this.inPtr  = exp.g(FRAME * 4);     // malloc float[480]
+    this.outPtr = exp.g(FRAME * 4);     // malloc float[480]
+    if (!this.st || !this.inPtr || !this.outPtr) throw new Error('RNNoise allocation failed');
+    this.refreshViews(); // malloc may have grown the heap
 
     this.ready = true;
   }

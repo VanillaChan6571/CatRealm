@@ -22,9 +22,17 @@ import { useTheaterChatPreviewStore } from '@/stores/theaterChatPreviewStore';
 import { useCallStore } from '@/stores/callStore';
 import { useVoiceStore } from '@/stores/voiceStore';
 import { useWorkItemStore } from '@/stores/workItemStore';
+import { useUIStore } from '@/stores/uiStore';
+import { useContentSocialStore } from '@/stores/contentSocialStore';
+import { forgetRealmContentPrefsSync } from '@/lib/realmContentPrefs';
 
 export function resetAllStores() {
   invalidateAccountSession();
+  useContentSocialStore.getState().reset();
+  forgetRealmContentPrefsSync();
+  // Close before auth/navigation can unmount the app layout. The viewer's
+  // subscription then releases its decrypted-file lease synchronously.
+  useUIStore.getState().closeMediaViewer();
   resetNotificationCache();
   cancelPendingServerSync();
   useTheaterStore.getState().leaveTheater();
@@ -40,6 +48,7 @@ export function resetAllStores() {
     conversations: [],
     messages: {},
     loading: {},
+    latestPageStatus: {},
     hasMore: {},
     oldestCursor: {},
     activeConversationId: null,
@@ -85,6 +94,8 @@ export function resetAllStores() {
     serverSyncStatus: 'idle',
     serverSyncMessage: null,
     activeServerId: null,
+    realmChannelSyncPending: null,
+    realmChannelSyncFailed: null,
     channels: {},
     categories: {},
     roles: {},

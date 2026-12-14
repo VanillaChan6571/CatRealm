@@ -51,6 +51,7 @@ import { VOICE_RECORDING_MIME, VOICE_RECORDING_NAME } from '@/lib/voiceMessages'
 import { createApi } from '@/lib/api';
 import { filterExpressionLookup } from '@/lib/expressionPermissions';
 import { getSocket } from '@/lib/socket';
+import { captureAccountSession } from '@/lib/accountSession';
 import type { BotCommand, BotScope, Channel, Role } from '@/types';
 
 type PendingAttachment = {
@@ -86,7 +87,7 @@ type MobileComposerProps = {
     attachments?: UploadedComposerAttachment[],
     localAttachments?: LocalComposerAttachment[],
     options?: ComposerSendOptions,
-  ) => void;
+  ) => void | boolean;
   placeholder: string;
   disabled?: boolean;
   allowText?: boolean;
@@ -202,13 +203,28 @@ export function MobileComposer({
   const isCentralAccount = useAuthStore((s) => s.user?.accountType === 'central');
   const activeServer = useServerStore((s) => s.activeServerId ? s.byId(s.activeServerId) : undefined);
   const activeServerUrl = activeServer?.url;
-  const activeServerToken = activeServer?.token || undefined;
   const firstServerUrl = useServerStore((s) => s.servers[0]?.url);
   const channelsSheetOpen = useUIStore((s) => s.channelsSheetOpen);
-  const effectiveServerUrl = serverUrl ?? activeServerUrl ?? firstServerUrl ?? authServerUrl;
+  const effectiveServerUrl = serverUrl ?? (isCentralAccount ? null : activeServerUrl ?? firstServerUrl ?? authServerUrl);
+  const effectiveServer = useServerStore((s) => s.servers.find((entry) => entry.url === effectiveServerUrl));
+  const realmChannelSyncPending = useServerStore((s) => s.realmChannelSyncPending);
+  const realmChannelSyncFailed = useServerStore((s) => s.realmChannelSyncFailed);
+  const effectiveServerToken = isCentralAccount ? effectiveServer?.token : token ?? activeServer?.token;
+  const realmReady = !isCentralAccount || (!!effectiveServer?.token && activeServer?.id === effectiveServer.id
+    && realmChannelSyncPending !== effectiveServer.id && realmChannelSyncFailed !== effectiveServer.id);
+  const isCurrentComposerRealm = useCallback(() => {
+    if (!isCentralAccount) return true;
+    const state = useServerStore.getState();
+    const current = state.servers.find((entry) => entry.url === effectiveServerUrl);
+    return !!current?.token && current.token === effectiveServerToken && current.id === state.activeServerId
+      && state.realmChannelSyncPending !== current.id && state.realmChannelSyncFailed !== current.id;
+  }, [isCentralAccount, effectiveServerUrl, effectiveServerToken]);
   // `#` suggestions list the channels of the realm this composer posts to.
   const mentionChannels = useServerStore((s) => {
-    const id = s.servers.find((entry) => entry.url === effectiveServerUrl)?.id ?? s.activeServerId;
+    const target = s.servers.find((entry) => entry.url === effectiveServerUrl);
+    if (isCentralAccount && (!target || target.id !== s.activeServerId
+      || s.realmChannelSyncPending === target.id || s.realmChannelSyncFailed === target.id)) return NO_CHANNELS;
+    const id = target?.id ?? s.activeServerId;
     return (id ? s.channels[id] : undefined) ?? NO_CHANNELS;
   });
   const composerExpressionLookup = useExpressionLookup(effectiveServerUrl);
@@ -231,37 +247,42 @@ export function MobileComposer({
     : null;
 
   const fetchBotCommands = useCallback(async () => {
-    if (!botCommandsEnabled || !effectiveServerUrl) return;
-    try {
-      const res = await createApi(effectiveServerUrl, activeServerToken).get<{ commands?: BotCommand[] }>('/api/bots/commands');
-      setBotCommands(Array.isArray(res.data?.commands) ? res.data.commands : []);
-    } catch {
+    if (!botCommandsEnabled || !effectiveServerUrl || !realmReady || !effectiveServerToken) {
       setBotCommands([]);
+      return;
     }
-  }, [activeServerToken, botCommandsEnabled, effectiveServerUrl]);
+    const session = captureAccountSession();
+    try {
+      const res = await createApi(effectiveServerUrl, effectiveServerToken).get<{ commands?: BotCommand[] }>('/api/bots/commands');
+      if (session.isSameSession() && isCurrentComposerRealm()) setBotCommands(Array.isArray(res.data?.commands) ? res.data.commands : []);
+    } catch {
+      if (session.isSameSession() && isCurrentComposerRealm()) setBotCommands([]);
+    }
+  }, [botCommandsEnabled, effectiveServerUrl, effectiveServerToken, isCurrentComposerRealm, realmReady]);
 
   useEffect(() => {
     void fetchBotCommands();
-    if (!botCommandsEnabled) return;
-    const socket = getSocket();
+    if (!botCommandsEnabled || !realmReady) return;
+    const socket = effectiveServerUrl ? getSocket(effectiveServerUrl) : null;
     const refresh = () => { void fetchBotCommands(); };
     socket?.on('bots:commands_updated', refresh);
     return () => { socket?.off('bots:commands_updated', refresh); };
-  }, [botCommandsEnabled, fetchBotCommands]);
+  }, [botCommandsEnabled, fetchBotCommands, effectiveServerUrl, realmReady]);
 
   // Realms only return mentionable roles from /api/roles, same as desktop.
   useEffect(() => {
-    if (!mentionsEnabled || !effectiveServerUrl) {
+    if (!mentionsEnabled || !effectiveServerUrl || !realmReady || !effectiveServerToken) {
       setMentionRoles([]);
       return;
     }
     let cancelled = false;
-    createApi(effectiveServerUrl, activeServerToken)
+    const session = captureAccountSession();
+    createApi(effectiveServerUrl, effectiveServerToken)
       .get<Role[]>('/api/roles')
-      .then((res) => { if (!cancelled) setMentionRoles(Array.isArray(res.data) ? res.data : []); })
-      .catch(() => { if (!cancelled) setMentionRoles([]); });
+      .then((res) => { if (!cancelled && session.isSameSession() && isCurrentComposerRealm()) setMentionRoles(Array.isArray(res.data) ? res.data : []); })
+      .catch(() => { if (!cancelled && session.isSameSession() && isCurrentComposerRealm()) setMentionRoles([]); });
     return () => { cancelled = true; };
-  }, [activeServerToken, effectiveServerUrl, mentionsEnabled]);
+  }, [effectiveServerToken, effectiveServerUrl, isCurrentComposerRealm, mentionsEnabled, realmReady]);
 
   const mentionSuggestions = useMemo(() => {
     if (channelQuery !== null) return buildChannelSuggestions(channelQuery, mentionChannels);
@@ -417,9 +438,11 @@ export function MobileComposer({
 
     if (deferUpload) return; // file goes up with the send request instead
 
+    const session = captureAccountSession();
     const { uploadChatFile } = await import('@/lib/uploadApi');
     await Promise.all(pending.map(async (item) => {
       try {
+        if (!channelId || !effectiveServerUrl || !session.isSameSession() || !isCurrentComposerRealm()) throw new Error('Realm unavailable');
         const uploaded = await uploadChatFile(item.localUri, item.mime, item.name, channelId, effectiveServerUrl);
         setPendingAttachments((prev) => prev.map((entry) =>
           entry.localUri === item.localUri ? { ...entry, uploaded, uploading: false } : entry
@@ -479,9 +502,11 @@ export function MobileComposer({
   };
 
   const invokeBotCommand = async (command: BotCommand, options: Record<string, string | number | boolean>): Promise<boolean> => {
-    if (!channelId || !effectiveServerUrl) return false;
+    if (!channelId || !effectiveServerUrl || !realmReady || !effectiveServerToken) return false;
+    const session = captureAccountSession();
     const emitInvoke = () => new Promise<{ status?: string; error?: string; requestedScopes?: BotScope[] }>((resolve) => {
-      const socket = getSocket();
+      if (!session.isSameSession() || !isCurrentComposerRealm()) return resolve({ status: 'error', error: 'Realm unavailable' });
+      const socket = effectiveServerUrl ? getSocket(effectiveServerUrl) : null;
       if (!socket) return resolve({ status: 'error', error: 'Not connected' });
       socket.emit('interaction:invoke', { botId: command.botId, command: command.name, channelId, threadId: null, options }, resolve);
     });
@@ -498,11 +523,11 @@ export function MobileComposer({
           { cancelable: true, onDismiss: () => resolve(false) },
         );
       });
-      if (!allowed) return false;
+      if (!allowed || !session.isSameSession() || !isCurrentComposerRealm()) return false;
       const requested = ack.requestedScopes?.length ? ack.requestedScopes : ['interactions'] as BotScope[];
       const scopes = Object.fromEntries(requested.map((scope) => [scope, true]));
       try {
-        await createApi(effectiveServerUrl, activeServerToken).put(`/api/bots/${command.botId}/consent`, { decision: 'allowed', scopes });
+        await createApi(effectiveServerUrl, effectiveServerToken).put(`/api/bots/${command.botId}/consent`, { decision: 'allowed', scopes });
       } catch {
         Alert.alert('Bot command failed', 'Could not save bot consent.');
         return false;
@@ -550,11 +575,12 @@ export function MobileComposer({
           }))
       : [];
     if (!serializedText && attachments.length === 0 && localAttachments.length === 0) return;
-    onSend(
+    const accepted = onSend(
       serializedText,
       attachments.length > 0 ? attachments : undefined,
       localAttachments.length > 0 ? localAttachments : undefined,
     );
+    if (accepted === false) return;
     setPendingAttachments([]);
     clearComposer();
   };
@@ -569,18 +595,20 @@ export function MobileComposer({
   const sendVoice = async (voiceExpiresAt: number | null) => {
     const uri = voiceUri;
     if (!uri || voiceSending) return;
-    setVoiceUri(null);
     if (deferUpload) {
-      onSend(undefined, undefined, [{ uri, name: VOICE_RECORDING_NAME, mime: VOICE_RECORDING_MIME, isNsfw: false }], { voiceExpiresAt });
-      closeVoice();
+      const accepted = onSend(undefined, undefined, [{ uri, name: VOICE_RECORDING_NAME, mime: VOICE_RECORDING_MIME, isNsfw: false }], { voiceExpiresAt });
+      if (accepted !== false) closeVoice();
       return;
     }
     setVoiceSending(true);
+    const session = captureAccountSession();
     try {
+      if (!channelId || !effectiveServerUrl || !session.isSameSession() || !isCurrentComposerRealm()) throw new Error('Realm unavailable');
       const { uploadChatFile } = await import('@/lib/uploadApi');
+      if (!session.isSameSession() || !isCurrentComposerRealm()) throw new Error('Realm unavailable');
       const uploaded = await uploadChatFile(uri, VOICE_RECORDING_MIME, VOICE_RECORDING_NAME, channelId, effectiveServerUrl);
-      onSend(undefined, [{ ...uploaded, isNsfw: false }], undefined, { voiceExpiresAt });
-      closeVoice();
+      const accepted = onSend(undefined, [{ ...uploaded, isNsfw: false }], undefined, { voiceExpiresAt });
+      if (accepted !== false) closeVoice();
     } catch (err) {
       // Keep the recording on screen so the user can retry the send.
       Alert.alert(t('chat.uploadFailed'), err instanceof Error ? err.message : t('chat.uploadFailed'));
@@ -609,7 +637,7 @@ export function MobileComposer({
   };
 
   const openExpressionPicker = () => {
-    if (effectiveServerUrl) prefetchExpressions(effectiveServerUrl);
+    if (effectiveServerUrl && (deferUpload || isCurrentComposerRealm())) prefetchExpressions(effectiveServerUrl);
     const button = pickerButtonRef.current;
     if (!button) {
       setPickerOpen(true);

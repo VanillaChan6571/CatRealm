@@ -5,13 +5,45 @@ import { clearRadioCache, getCachedRadioUrl, saveRadioTrack } from './radioCache
 
 // CatRealm Radio is a "live" station: the track position is derived from the
 // listener's local wall clock, so everyone hears the same part at the same local
-// time. With the 2h track, 03:26 local starts at 01:26:00 (time-of-day mod length).
-export const RADIO_TRACK_TITLE = 'Cozy Vibes';
-// Central hosts the file (see Agents-Docs/HANDOFF-Central-CatRealm-Radio.md).
-// VITE_RADIO_TRACK_URL overrides it, e.g. to point at a CDN instead.
-export const RADIO_TRACK_DEFAULT_PATH = '/radio/CatRealmCozyVibes.mp3';
-export const RADIO_TRACK_URL: string = import.meta.env.VITE_RADIO_TRACK_URL
-  || `${AUTH_BASE}${RADIO_TRACK_DEFAULT_PATH}`;
+// time. With a 2h track, 03:26 local starts at 01:26:00 (time-of-day mod length).
+// Central hosts the files (see Agents-Docs/HANDOFF-Central-CatRealm-Radio.md).
+
+export type RadioScene = 'night' | 'winter';
+
+export type RadioStation = {
+  id: string;
+  title: string;
+  // Path on Central (and on the catrealm.app site, the fallback host).
+  path: string;
+  // The Now Playing strip's backdrop for this station.
+  scene: RadioScene;
+};
+
+export const RADIO_STATIONS: readonly RadioStation[] = [
+  { id: 'cozy', title: 'Cozy Vibes', path: '/radio/CatRealmCozyVibes.mp3', scene: 'night' },
+  { id: 'winter', title: 'Winter Vibes', path: '/radio/CatRealmWinterVibes.mp3', scene: 'winter' },
+];
+export const DEFAULT_RADIO_STATION_ID = 'cozy';
+
+// The public site serves the same radio folder. It's only a fallback: it has no
+// CORS headers, so a track played from it streams but can't be saved offline.
+const RADIO_FALLBACK_BASE = 'https://catrealm.app';
+
+export function getRadioStation(id: string | null | undefined): RadioStation {
+  return RADIO_STATIONS.find((station) => station.id === id) ?? RADIO_STATIONS[0];
+}
+
+/** Where to fetch a station from, in order. VITE_RADIO_TRACK_URL overrides Cozy Vibes (e.g. a CDN). */
+export function radioStationUrls(station: RadioStation): string[] {
+  const override = station.id === DEFAULT_RADIO_STATION_ID ? import.meta.env.VITE_RADIO_TRACK_URL : undefined;
+  const primary = override || `${AUTH_BASE}${station.path}`;
+  const fallback = `${RADIO_FALLBACK_BASE}${station.path}`;
+  return primary === fallback ? [primary] : [primary, fallback];
+}
+
+/** Each station's primary URL: the copies worth keeping saved on this device. */
+export const RADIO_STATION_URLS: readonly string[] = RADIO_STATIONS.map((station) => radioStationUrls(station)[0]);
+
 // Fallback until metadata loads; the real duration replaces it.
 const RADIO_TRACK_FALLBACK_SECONDS = 7200;
 // Re-seek when buffering/sleep drifts us further than this from the clock.
@@ -19,6 +51,8 @@ const RADIO_DRIFT_TOLERANCE_SECONDS = 4;
 const RADIO_DRIFT_CHECK_MS = 15_000;
 const RADIO_VOLUME_KEY = 'catrealm:radio-volume';
 const RADIO_NIGHT_SKY_KEY = 'catrealm:radio-night-sky';
+const RADIO_STATION_KEY = 'catrealm:radio-station';
+const RADIO_SNOW_KEY = 'catrealm:radio-snow';
 // Only save the full track for listeners who stay a while.
 const RADIO_SAVE_AFTER_MS = 60_000;
 
@@ -49,15 +83,35 @@ function readStoredNightSky(): boolean {
   return true;
 }
 
+function readStoredSnow(): boolean {
+  try {
+    return localStorage.getItem(RADIO_SNOW_KEY) === 'on';
+  } catch { /* storage unavailable */ }
+  return false;
+}
+
+function readStoredStation(): string {
+  try {
+    return getRadioStation(localStorage.getItem(RADIO_STATION_KEY)).id;
+  } catch { /* storage unavailable */ }
+  return DEFAULT_RADIO_STATION_ID;
+}
+
 type RadioState = {
   status: RadioStatus;
+  stationId: string;
   volume: number;
+  // Show the station's scene (night sky, snowfall) behind Now Playing.
   nightSky: boolean;
-  play: () => void;
+  // Snow falling over the whole client while the radio plays.
+  snow: boolean;
+  // Tune in to `stationId` (default: the current station).
+  play: (stationId?: string) => void;
   stop: () => void;
   toggle: () => void;
   setVolume: (volume: number) => void;
   toggleNightSky: () => void;
+  toggleSnow: () => void;
 };
 
 let audio: HTMLAudioElement | null = null;
@@ -97,14 +151,12 @@ function teardown() {
   }
 }
 
-export const useRadioStore = create<RadioState>((set, get) => ({
-  status: 'stopped',
-  volume: readStoredVolume(),
-  nightSky: readStoredNightSky(),
-
-  play: () => {
-    if (typeof window === 'undefined') return;
+export const useRadioStore = create<RadioState>((set, get) => {
+  // Plays `station` from its `attempt`-th URL; on a load error, tries the next.
+  const start = (station: RadioStation, attempt: number) => {
     teardown();
+    const urls = radioStationUrls(station);
+    const url = urls[attempt];
     const el = new Audio();
     audio = el;
     el.preload = 'metadata';
@@ -130,9 +182,13 @@ export const useRadioStore = create<RadioState>((set, get) => ({
     });
     el.addEventListener('error', () => {
       if (audio !== el) return;
-      console.warn('[Radio] stream error:', el.error?.code, el.error?.message);
+      console.warn('[Radio] stream error:', station.id, url, el.error?.code, el.error?.message);
       // A bad saved copy shouldn't stick: drop it so the next play streams.
       if (localUrl) void clearRadioCache();
+      if (!localUrl && attempt + 1 < urls.length) {
+        start(station, attempt + 1);
+        return;
+      }
       teardown();
       set({ status: 'error' });
     });
@@ -141,46 +197,70 @@ export const useRadioStore = create<RadioState>((set, get) => ({
       if (audio === el && !el.paused) syncToClock(el);
     }, RADIO_DRIFT_CHECK_MS);
 
-    void getCachedRadioUrl(RADIO_TRACK_URL).then((cachedUrl) => {
+    const resolveSource = attempt === 0 ? getCachedRadioUrl(url) : Promise.resolve(null);
+    void resolveSource.then((cachedUrl) => {
       if (audio !== el) {
         if (cachedUrl) URL.revokeObjectURL(cachedUrl);
         return;
       }
       localUrl = cachedUrl;
-      el.src = cachedUrl ?? RADIO_TRACK_URL;
-      if (!cachedUrl) {
+      el.src = cachedUrl ?? url;
+      // Only the primary (Central) copy can be saved: the fallback has no CORS.
+      if (!cachedUrl && attempt === 0) {
         saveTimer = setTimeout(() => {
           saveTimer = null;
-          if (audio === el) void saveRadioTrack(RADIO_TRACK_URL);
+          if (audio === el) void saveRadioTrack(url, RADIO_STATION_URLS);
         }, RADIO_SAVE_AFTER_MS);
       }
     });
-  },
+  };
 
-  stop: () => {
-    teardown();
-    set({ status: 'stopped' });
-  },
+  return {
+    status: 'stopped',
+    stationId: readStoredStation(),
+    volume: readStoredVolume(),
+    nightSky: readStoredNightSky(),
+    snow: readStoredSnow(),
 
-  toggle: () => {
-    const { status, play, stop } = get();
-    if (status === 'playing' || status === 'loading') stop();
-    else play();
-  },
+    play: (stationId) => {
+      if (typeof window === 'undefined') return;
+      const station = getRadioStation(stationId ?? get().stationId);
+      try { localStorage.setItem(RADIO_STATION_KEY, station.id); } catch { /* storage unavailable */ }
+      set({ stationId: station.id });
+      start(station, 0);
+    },
 
-  setVolume: (volume) => {
-    const next = Math.max(0, Math.min(100, Math.round(volume)));
-    if (audio) audio.volume = next / 100;
-    try { localStorage.setItem(RADIO_VOLUME_KEY, String(next)); } catch { /* storage unavailable */ }
-    set({ volume: next });
-  },
+    stop: () => {
+      teardown();
+      set({ status: 'stopped' });
+    },
 
-  toggleNightSky: () => {
-    const next = !get().nightSky;
-    try { localStorage.setItem(RADIO_NIGHT_SKY_KEY, next ? 'on' : 'off'); } catch { /* storage unavailable */ }
-    set({ nightSky: next });
-  },
-}));
+    toggle: () => {
+      const { status, play, stop } = get();
+      if (status === 'playing' || status === 'loading') stop();
+      else play();
+    },
+
+    setVolume: (volume) => {
+      const next = Math.max(0, Math.min(100, Math.round(volume)));
+      if (audio) audio.volume = next / 100;
+      try { localStorage.setItem(RADIO_VOLUME_KEY, String(next)); } catch { /* storage unavailable */ }
+      set({ volume: next });
+    },
+
+    toggleNightSky: () => {
+      const next = !get().nightSky;
+      try { localStorage.setItem(RADIO_NIGHT_SKY_KEY, next ? 'on' : 'off'); } catch { /* storage unavailable */ }
+      set({ nightSky: next });
+    },
+
+    toggleSnow: () => {
+      const next = !get().snow;
+      try { localStorage.setItem(RADIO_SNOW_KEY, next ? 'on' : 'off'); } catch { /* storage unavailable */ }
+      set({ snow: next });
+    },
+  };
+});
 
 export function getRadioPosition(): { current: number; total: number } | null {
   if (!audio) return null;

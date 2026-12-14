@@ -1,6 +1,6 @@
 {
   "name": "catrealm-client-tauri",
-  "version": "1.9.8",
+  "version": "1.9.9",
   "private": true,
   "description": "CatRealm desktop client — Tauri 2 spike. Loads the existing CatRealm-Client renderer.",
   "scripts": {

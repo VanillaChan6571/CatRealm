@@ -13,6 +13,7 @@ import { oneTimeCodeKeyboardType } from '@/hooks/useDeviceLayout';
 
 type RecoveryState = { incoming: DMKeyRecoveryRequest | null; outgoing: DMKeyRecoveryRequest | null; serverNowMs?: number };
 type LookupIssue = { source: 'recovery' | 'key' | 'device'; status: number | null };
+const EMPTY_FAILED_KEYS: number[] = [];
 
 function lookupIssueText(issue: LookupIssue): string {
   if (issue.source === 'device') return 'This device could not read its local encryption identity. Open device settings and try registering it again.';
@@ -30,12 +31,13 @@ function responseStatus(error: unknown): number | null {
   return typeof status === 'number' ? status : null;
 }
 
-export function DMKeyRecoveryPanel({ conversationId, otherUsername, onIncomingChange, onLocalKeyNeedsTrustChange, decryptFailure, keySyncRetryAt, onRetryMessages, onOpenDeviceSettings }: {
+export function DMKeyRecoveryPanel({ conversationId, otherUsername, onIncomingChange, onLocalKeyNeedsTrustChange, decryptFailure, failedKeyVersions = EMPTY_FAILED_KEYS, keySyncRetryAt, onRetryMessages, onOpenDeviceSettings }: {
   conversationId: string;
   otherUsername: string;
   onIncomingChange: (pending: boolean) => void;
   onLocalKeyNeedsTrustChange?: (needsTrust: boolean) => void;
   decryptFailure?: 2 | 'unknown' | 'rate_limited' | null;
+  failedKeyVersions?: number[];
   keySyncRetryAt?: number;
   onRetryMessages?: () => Promise<unknown>;
   onOpenDeviceSettings?: () => void;
@@ -47,6 +49,7 @@ export function DMKeyRecoveryPanel({ conversationId, otherUsername, onIncomingCh
   const [manifest, setManifest] = useState<DMKeyManifest | null>(null);
   const [localDeviceId, setLocalDeviceId] = useState<string | null>(null);
   const [hasLocalKey, setHasLocalKey] = useState(false);
+  const [recoveryKeyVersion, setRecoveryKeyVersion] = useState<number | null>(null);
   const [selfApprovalUnavailable, setSelfApprovalUnavailable] = useState(false);
   const [lookupIssue, setLookupIssue] = useState<LookupIssue | null>(null);
   const [checked, setChecked] = useState(false);
@@ -67,6 +70,13 @@ export function DMKeyRecoveryPanel({ conversationId, otherUsername, onIncomingCh
       fetchDMKeyManifest(conversationId),
     ]);
     const deviceId = manifestResult.status === 'fulfilled' ? await getLocalDeviceId().catch(() => null) : null;
+    const targetVersion = manifestResult.status === 'fulfilled' && manifestResult.value.activeKeyVersion != null
+      ? manifestResult.value.activeSuite === 'v3' && manifestResult.value.activeProposalId
+        ? failedKeyVersions.find((version) => version < manifestResult.value.activeKeyVersion!
+          && !manifestResult.value.devices.some((device) => device.id === deviceId && device.hasWrappedKeyVersions.includes(version)))
+          ?? manifestResult.value.activeKeyVersion
+        : manifestResult.value.activeKeyVersion
+      : null;
     const localKey = manifestResult.status === 'fulfilled' && manifestResult.value.activeKeyVersion != null
       ? await getLocalConversationSecret(conversationId, manifestResult.value.activeKeyVersion).catch(() => null)
       : null;
@@ -87,10 +97,11 @@ export function DMKeyRecoveryPanel({ conversationId, otherUsername, onIncomingCh
     setManifest(manifestResult.status === 'fulfilled' ? manifestResult.value : null);
     setLocalDeviceId(deviceId);
     setHasLocalKey(Boolean(localKey));
+    setRecoveryKeyVersion(targetVersion);
     setEligible(statusResult.status === 'fulfilled' && manifestResult.status === 'fulfilled' && deviceId !== null
-      ? canRequestPeerKeyRecovery(manifestResult.value, userId, deviceId)
+      ? canRequestPeerKeyRecovery(manifestResult.value, userId, deviceId, targetVersion)
       : false);
-  }, [conversationId, userId]);
+  }, [conversationId, userId, failedKeyVersions]);
 
   useEffect(() => {
     let alive = true;
@@ -99,6 +110,7 @@ export function DMKeyRecoveryPanel({ conversationId, otherUsername, onIncomingCh
     setManifest(null);
     setLocalDeviceId(null);
     setHasLocalKey(false);
+    setRecoveryKeyVersion(null);
     setSelfApprovalUnavailable(false);
     setLookupIssue(null);
     setChecked(false);
@@ -174,7 +186,7 @@ export function DMKeyRecoveryPanel({ conversationId, otherUsername, onIncomingCh
   const request = (method: 'totp' | 'passkey') => run(async () => {
     await verifyFactor(method);
     assertActiveAccount();
-    await api.post(`/api/dms/conversations/${conversationId}/key-recovery`, { deviceId: await getLocalDeviceId() });
+    await api.post(`/api/dms/conversations/${conversationId}/key-recovery`, { deviceId: await getLocalDeviceId(), keyVersion: recoveryKeyVersion });
   });
   const requestSurvivorTrust = () => run(async () => {
     await verifyFactor('totp');
@@ -228,8 +240,10 @@ export function DMKeyRecoveryPanel({ conversationId, otherUsername, onIncomingCh
     }
   });
   const countdown = state.incoming?.reviewUntil ? Math.max(0, Math.ceil((state.incoming.reviewUntil * 1000 - now - clockOffsetMs) / 1000)) : 20;
-  const peerHasKey = manifest?.activeKeyVersion != null && manifest.devices.some((device) =>
-    device.userId !== userId && device.dmTrustState === 'trusted' && device.hasWrappedKeyVersions.includes(manifest.activeKeyVersion!));
+  const peerHasKey = recoveryKeyVersion != null && manifest?.devices.some((device) =>
+    device.userId !== userId && device.dmTrustState === 'trusted' && device.hasWrappedKeyVersions.includes(recoveryKeyVersion));
+  const recoveringHistory = manifest?.activeSuite === 'v3' && Boolean(manifest.activeProposalId) && recoveryKeyVersion != null
+    && manifest.activeKeyVersion != null && recoveryKeyVersion < manifest.activeKeyVersion;
   const retry = () => void run(async () => { await onRetryMessages?.(); });
   const approveSurvivor = () => void run(async () => {
     assertActiveAccount();
@@ -316,8 +330,10 @@ export function DMKeyRecoveryPanel({ conversationId, otherUsername, onIncomingCh
       <Text variant="bodySmall" color={theme.colors.text2}>Too many key requests were sent while opening this conversation. Wait for the limit to reset, then retry.</Text>
       {action(retryCountdown > 0 ? `Retry in ${retryCountdown} seconds` : 'Retry messages', retry, busy || retryCountdown > 0)}
     </> : eligible ? <>
-      <Text variant="body" style={{ fontWeight: '700' }}>Request decrypt</Text>
-      <Text variant="bodySmall" color={theme.colors.text2}>None of your trusted devices can decrypt this DM. Ask {otherUsername} to verify their identity and share an encrypted copy with this device. Verify your identity first.</Text>
+      <Text variant="body" style={{ fontWeight: '700' }}>{recoveringHistory ? 'Restore V2 history' : 'Request decrypt'}</Text>
+      <Text variant="bodySmall" color={theme.colors.text2}>{recoveringHistory
+        ? `This device can use V3, but needs the older V2 history key. Ask ${otherUsername} to verify and share that key with this device. Your V3 messages remain available.`
+        : `None of your trusted devices can decrypt this DM. Ask ${otherUsername} to verify their identity and share an encrypted copy with this device. Verify your identity first.`}</Text>
       <TextInput accessibilityLabel="2FA code for DM key recovery" keyboardType={oneTimeCodeKeyboardType} textContentType="oneTimeCode" value={totp} onChangeText={setTotp} maxLength={6} placeholder="6-digit 2FA code" placeholderTextColor={theme.colors.text3} style={{ color: theme.colors.text, borderColor: theme.colors.lineSoft, borderWidth: 1, borderRadius: 8, padding: 8 }} />
       {action('Request decrypt with 2FA', () => void request('totp'))}
       {action('Request decrypt with passkey', () => void request('passkey'))}

@@ -50,7 +50,7 @@ export function VoiceCallBackground() {
     : { className: '', style: {} };
 
   return (
-    <div className="pointer-events-none absolute inset-0" aria-hidden="true">
+    <div className="pointer-events-none absolute inset-0 overflow-hidden [container-type:size]" aria-hidden="true">
       {/* Gradient base; also the fallback while media loads or is missing. */}
       <div
         className={`absolute inset-0 ${animation.className}`}

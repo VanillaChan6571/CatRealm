@@ -1,6 +1,6 @@
 import { useState, useEffect } from 'react';
 import { View, TextInput, StyleSheet, ActivityIndicator } from 'react-native';
-import { useRouter } from 'expo-router';
+import { useLocalSearchParams, useRouter } from 'expo-router';
 import { useTranslation } from 'react-i18next';
 import { useTheme } from '@/theme';
 import { AuthCard, AuthScreenHeader, AuthScreenShell, Text, Pressable } from '@/components';
@@ -10,9 +10,13 @@ export default function LocalLoginScreen() {
   const theme = useTheme();
   const { t } = useTranslation();
   const router = useRouter();
+  const { accountChoice: routeChoice } = useLocalSearchParams<{ accountChoice?: string }>();
   const [username, setUsername] = useState('');
   const [credential, setCredential] = useState('');
   const [method, setMethod] = useState<'password' | 'totp'>('password');
+  const [mixedChoice, setMixedChoice] = useState<'local' | 'central_fallback'>(
+    routeChoice === 'central_fallback' ? 'central_fallback' : 'local',
+  );
 
   const localLogin = useAuthStore((s) => s.localLogin);
   const serverInfo = useAuthStore((s) => s.serverInfo);
@@ -22,8 +26,14 @@ export default function LocalLoginScreen() {
   const loading = useAuthStore((s) => s.loading);
   const error = useAuthStore((s) => s.error);
   const clearError = useAuthStore((s) => s.clearError);
-  const totpAvailable = !!serverInfo?.localTotpAuth && !!serverUrl?.startsWith('https://');
+  const totpAvailable = !!(serverInfo?.localTotpAuth || serverInfo?.accountClaimTotpAuth) && !!serverUrl?.startsWith('https://');
   const effectiveMethod = totpAvailable ? method : 'password';
+  const accountChoice = serverInfo?.mode === 'central_only' ? 'central_fallback'
+    : serverInfo?.mode === 'decentral_only' ? 'local' : mixedChoice;
+
+  useEffect(() => {
+    setMixedChoice(routeChoice === 'central_fallback' ? 'central_fallback' : 'local');
+  }, [routeChoice]);
 
   useEffect(() => {
     if (token && user) router.replace('/(app)/(tabs)/home');
@@ -32,7 +42,7 @@ export default function LocalLoginScreen() {
   const handleSignIn = () => {
     if (!username.trim() || !credential) return;
     clearError();
-    void localLogin(username.trim(), credential, effectiveMethod);
+    void localLogin(username.trim(), credential, effectiveMethod, accountChoice);
   };
 
   return (
@@ -45,6 +55,19 @@ export default function LocalLoginScreen() {
       />
 
       <AuthCard>
+          {serverInfo?.mode === 'mixed' ? <View style={{ flexDirection: 'row', gap: 12, marginBottom: theme.spacing.md }}>
+            <Pressable accessibilityRole="button" accessibilityState={{ selected: accountChoice === 'local' }}
+              onPress={() => { setMixedChoice('local'); setCredential(''); clearError(); }}>
+              <Text variant="bodySmall" color={accountChoice === 'local' ? theme.colors.accent : theme.colors.text3}>Local account</Text>
+            </Pressable>
+            <Pressable accessibilityRole="button" accessibilityState={{ selected: accountChoice === 'central_fallback' }}
+              onPress={() => { setMixedChoice('central_fallback'); setCredential(''); clearError(); }}>
+              <Text variant="bodySmall" color={accountChoice === 'central_fallback' ? theme.colors.accent : theme.colors.text3}>Central fallback</Text>
+            </Pressable>
+          </View> : null}
+          {accountChoice === 'central_fallback' ? <Text variant="bodySmall" color={theme.colors.text2} style={{ marginBottom: theme.spacing.md }}>
+            Sign in to your Central-linked Realm account with its enrolled Realm-local credential.
+          </Text> : null}
           {totpAvailable ? <View style={{ flexDirection: 'row', gap: 12, marginBottom: theme.spacing.md }}>
             <Pressable onPress={() => { setMethod('password'); setCredential(''); clearError(); }}>
               <Text variant="bodySmall" color={method === 'password' ? theme.colors.accent : theme.colors.text3}>Password</Text>
@@ -138,7 +161,7 @@ export default function LocalLoginScreen() {
             )}
           </Pressable>
 
-          {serverInfo?.registrationOpen ? (
+          {serverInfo?.registrationOpen && serverInfo.mode !== 'central_only' ? (
             <Pressable minHit={32} onPress={() => router.push('/(auth)/local-register')}>
               <Text variant="caption" color={theme.colors.text3}>
                 {t('auth.createLocalLink')}
@@ -146,7 +169,7 @@ export default function LocalLoginScreen() {
             </Pressable>
           ) : null}
 
-          {serverInfo?.mode === 'mixed' ? (
+          {serverInfo?.mode === 'mixed' || serverInfo?.mode === 'central_only' ? (
             <Pressable minHit={32} onPress={() => router.push('/(auth)/central-login')}>
               <Text variant="caption" color={theme.colors.text3}>
                 {t('auth.signInCentral')}

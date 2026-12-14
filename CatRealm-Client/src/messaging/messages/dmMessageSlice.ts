@@ -67,7 +67,8 @@ function v2KeyVersion(input: unknown): number | null {
 }
 
 function isMissingKeyError(error: unknown): boolean {
-  if (error instanceof Error && error.message === 'No v2 DM key available for this device') return true;
+  if (error instanceof Error && (error.message === 'No v2 DM key available for this device'
+    || error.message === 'No DM key available for this device')) return true;
   return typeof (error as { response?: { status?: unknown } })?.response?.status === 'number';
 }
 

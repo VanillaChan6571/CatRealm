@@ -14,6 +14,7 @@ jest.mock('@/lib/storage', () => {
     accountCentralDeviceSecretKey: (id: string) => `secret.${id}`,
     accountDeviceIdKey: (id: string) => `device.${id}`,
     accountDeviceDmPrivateKeyKey: (id: string) => `dm.${id}`,
+    accountDeviceDmPqSeedKey: (id: string) => `pq.${id}`,
     accountDeviceNotificationPrivateKeyKey: (id: string) => `notification.${id}`,
     secureStorage: {
       get: async (key: string) => values.get(key) ?? null,
@@ -119,6 +120,7 @@ test('sign-out revokes the bound Central session before removing its device proo
 
   await useAuthStore.getState().centralLogin('logout', '123456');
   const proof = await getCentralDeviceHeadersForUser('id-logout');
+  await secureStorage.set('pq.id-logout', 'old-v3-seed');
   await useAuthStore.getState().signOut();
   const logout = mockPost.mock.calls.find(([url]) => url === 'https://auth.catrealm.app/api/login/logout');
   expect(logout?.[2].headers).toMatchObject({
@@ -126,6 +128,7 @@ test('sign-out revokes the bound Central session before removing its device proo
     ...proof,
   });
   expect(await getCentralDeviceHeadersForUser('id-logout')).toEqual({});
+  expect(await secureStorage.get('pq.id-logout')).toBeNull();
   expect(useAuthStore.getState().token).toBeNull();
 });
 
@@ -180,4 +183,25 @@ test('registration fetches the captcha config as mobile and sends the token to C
   expect(mockPost).toHaveBeenLastCalledWith(expect.stringMatching(/\/api\/register\/start$/),
     expect.objectContaining({ username: 'Nya4', captchaToken: 'captcha-token', confirmAge18: true }), expect.anything());
   expect(useAuthStore.getState().centralRegPending).toEqual({ pendingId: 'p1', qrCode: 'qr', manualCode: 'm' });
+});
+
+test('Realm local login selects Central fallback only when explicitly requested', async () => {
+  mockPost.mockReset();
+  mockGet.mockReset();
+  mockPost.mockResolvedValue({ data: {
+    token: 'realm-token',
+    user: { id: 'realm-user', username: 'alice', accountType: 'local' },
+  } });
+  mockGet.mockResolvedValue({ data: { username: 'alice', status: 'online' } });
+  await useAuthStore.getState().setActiveServer('https://realm.example');
+
+  await useAuthStore.getState().localLogin('alice', 'fallback-secret', 'password', 'central_fallback');
+  expect(mockPost.mock.calls[0][1]).toMatchObject({
+    username: 'alice', method: 'password', password: 'fallback-secret', accountChoice: 'central_fallback',
+  });
+
+  await useAuthStore.getState().localLogin('alice', 'local-secret', 'password', 'local');
+  expect(mockPost.mock.calls[1][1]).toEqual({
+    username: 'alice', method: 'password', password: 'local-secret',
+  });
 });

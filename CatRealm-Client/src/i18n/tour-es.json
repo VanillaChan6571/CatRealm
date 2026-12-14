@@ -1,5 +1,6 @@
 {
   "label": "recorrido por la aplicación",
+  "guideName": "Mewna",
   "controls": {
     "skip": "Saltar recorrido",
     "back": "Atrás",
@@ -17,107 +18,119 @@
   "steps": [
     {
       "title": "Bienvenido a CatRealm",
-      "body": "Un vistazo rápido a dónde vive todo. Puedes omitirlo en cualquier momento."
+      "body": "¡Hola! Soy Mewna Realmi, pero puedes llamarme Mewna~ Cada reino es una estrella que cuido, ¡y acaba de llegar una luz nueva: tú! Deja que te enseñe todo. Puedes saltar el recorrido cuando quieras."
     },
     {
       "title": "Hogar",
-      "body": "Tus amigos, mensajes directos y chats grupales viven aquí. Haga clic en él para regresar desde cualquier servidor."
+      "body": "Este es tu Hogar, donde se reúnen tus amigos, mensajes directos y chats de grupo. Haz clic aquí para volver desde cualquier reino."
     },
     {
       "title": "amigos y notas",
-      "body": "Tus notificaciones y lista de amigos, agregar amigos y tus notas personales."
+      "body": "Aquí viven tus notificaciones y tu lista de amigos, además de añadir amigos y tus notas personales."
     },
     {
       "title": "Descubrir servidores",
-      "body": "Explore los servidores públicos aquí y únase a cualquiera que parezca divertido."
+      "body": "¡Mi lugar favorito! Aquí brilla cada reino público. Explora y únete a cualquier estrella que te parezca divertida."
     },
     {
       "title": "Tus conversaciones",
-      "body": "Cambie entre chats directos y chats grupales."
+      "body": "Salta entre tus chats directos y tus chats de grupo aquí."
     },
     {
       "title": "Unirse a un servidor",
-      "body": "Únase a un reino con una invitación o conéctese a un servidor por su dirección."
+      "body": "¿Tienes una invitación? Únete a un reino aquí, o conéctate a un servidor con su dirección. Los viajeros siempre son bienvenidos~"
     },
     {
       "title": "Micrófono, sonido, privacidad y registro de cambios.",
-      "body": "Silencia o ensordece, abre tu panel de privacidad y mira las novedades."
+      "body": "Silénciate o ensordécete, echa un vistazo a tu panel de privacidad y mira las novedades. Mmm, ¡yo siempre leo el registro de cambios primero!"
     },
     {
       "title": "Tu perfil",
-      "body": "Su nombre y estado. Haz clic en él en cualquier momento para editar tu perfil."
+      "body": "¡Esa eres tú! Tu nombre y tu estado. Haz clic cuando quieras para editar tu perfil."
+    },
+    {
+      "title": "Canales",
+      "body": "Los canales de este reino. Canales de texto para charlar y canales de voz para entrar y hablar. ¡Haz clic en uno para entrar~!"
+    },
+    {
+      "title": "Quién está aquí",
+      "body": "Todos los de este reino, y quién está brillando en línea ahora mismo."
+    },
+    {
+      "title": "Tu perfil y ajustes",
+      "body": "¡Esa pequeña estrella eres tú! Haz clic en tu nombre para abrir tu perfil y los ajustes."
     },
     {
       "title": "Abrir configuración",
-      "body": "Haga clic en el engranaje de configuración para continuar."
+      "body": "Ahora haz clic en el engranaje de ajustes, por favor~"
     },
     {
       "title": "Perfil principal",
-      "body": "Cómo aparece en CatRealm: imagen, banner, nombre para mostrar, biografía y estado."
+      "body": "Cómo brillas en todo CatRealm: tu foto, banner, nombre visible, biografía y estado."
     },
     {
       "title": "Añadir una foto de perfil",
-      "body": "Haz clic en tu avatar para cargar uno."
+      "body": "Haz clic en tu avatar para subir una foto, ¡así todos verán tu luz!"
     },
     {
       "title": "Añadir un banner",
-      "body": "Sube un banner en la parte superior de tu tarjeta de perfil."
+      "body": "Y un banner para la parte de arriba de tu perfil. Hazlo tuyo~"
     },
     {
       "title": "Perfiles de servidor",
-      "body": "Utilice una imagen o banner diferente en servidores específicos. Su perfil principal es el alternativo."
+      "body": "¿Quieres verte distinto en algunos reinos? Pon una foto o banner por servidor. Tu perfil principal se usa en todos los demás."
     },
     {
       "title": "Seguridad de la cuenta",
-      "body": "Sus dispositivos registrados, claves de acceso y claves de seguridad."
+      "body": "Tus dispositivos conectados, llaves de acceso y llaves de seguridad. Yo cuido de mis estrellas, y esto cuida de ti."
     },
     {
       "title": "Voz",
-      "body": "Micrófono y parlantes, y actividad de voz o pulsar para hablar."
+      "body": "Tu micrófono y altavoces, además de detección de voz o pulsar para hablar."
     },
     {
       "title": "Notificaciones",
-      "body": "Notificaciones push móviles y sonidos para mensajes, llamadas y voz."
+      "body": "Notificaciones push en el móvil y los sonidos de mensajes, llamadas y voz."
     },
     {
       "title": "Apariencia",
-      "body": "Temas, temas personalizados y qué tan pesadas son las animaciones."
+      "body": "Temas, temas personalizados y lo animadas que son las animaciones. ¡Elige lo que se sienta como en casa!"
     },
     {
       "title": "Emoticones",
-      "body": "Qué tan grandes aparecen los emoticones, además de tus emoticones personales."
+      "body": "Qué tan grandes se ven los emotes, además de tus propios emotes personales."
     },
     {
       "title": "De oficina",
-      "body": "Abrir al inicio, minimizar en la bandeja y abrir enlaces dentro de CatRealm."
+      "body": "Abrir al iniciar, minimizar a la bandeja y abrir enlaces dentro de CatRealm."
     },
     {
       "title": "Actualizaciones",
-      "body": "Busque actualizaciones y elija su canal de actualización."
+      "body": "Busca actualizaciones y elige tu canal de actualizaciones."
     },
     {
       "title": "Formato de hora",
-      "body": "Un reloj de 12 o 24 horas."
+      "body": "Un reloj de 12 o 24 horas, como prefieras."
     },
     {
       "title": "Idioma",
-      "body": "El idioma que utiliza CatRealm en este dispositivo."
+      "body": "El idioma que habla CatRealm en este dispositivo."
     },
     {
       "title": "Modo transmisor",
-      "body": "Oculta información personal y silencia los sonidos mientras transmites o grabas."
+      "body": "¿Vas a transmitir? Esto oculta tu información personal y silencia los sonidos mientras transmites o grabas. Listo, ¿verdad~?"
     },
     {
       "title": "Contenido y redes sociales",
-      "body": "Filtros NSFW y los dominios de enlace en los que confía."
+      "body": "Filtros NSFW y los dominios de enlaces en los que confías."
     },
     {
       "title": "Laboratorio de gatos",
-      "body": "Características experimentales. Divertido, pero úsalos bajo tu propia responsabilidad."
+      "body": "¡Funciones experimentales! Divertidas para probar, pero úsalas bajo tu propio riesgo, jeje."
     },
     {
       "title": "Estás todo listo",
-      "body": "Puedes reproducir este recorrido desde Configuración cuando quieras. ¡Divertirse!"
+      "body": "¡Eso es todo! Puedes repetir este recorrido desde Ajustes cuando quieras. Ahora ve a brillar, pequeña estrella~"
     }
   ]
 }

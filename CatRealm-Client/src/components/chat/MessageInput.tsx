@@ -2,7 +2,7 @@ import { useState, useRef, useCallback, useEffect, useMemo } from 'react';
 import { useTranslation } from 'react-i18next';
 import axios from 'axios';
 import { isHttpGatewayRealm } from '../../lib/httpRealmGateway';
-import { useMessageStore } from '../../stores/messageStore';
+import { findLastOwnEditableMessageId, useMessageStore } from '../../stores/messageStore';
 import { usePresenceStore } from '../../stores/presenceStore';
 import { useChannelStore } from '../../stores/channelStore';
 import { useAuthStore } from '../../stores/authStore';
@@ -1184,7 +1184,7 @@ export function MessageInput({ threadId = null, allowText = true, forceMediaButt
       const form = new FormData();
       form.append('file', blob, 'voice-message.webm');
       form.append('channelId', activeChannelId);
-      const res = await api.post<{ url: string; mime: string; size: number }>('/api/uploads/chat', form, {
+      const res = await api.post<{ url: string; mime: string; size: number }>(`/api/uploads/chat?channelId=${encodeURIComponent(activeChannelId)}`, form, {
         headers: { 'Content-Type': 'multipart/form-data' },
       });
       setPendingVoiceAttachment({ blob, waveformData: _waveformData, uploadResult: res.data });
@@ -1312,6 +1312,18 @@ export function MessageInput({ threadId = null, allowText = true, forceMediaButt
         return;
       }
     }
+    // ArrowUp in an empty composer edits your last message here.
+    if (
+      e.key === 'ArrowUp' && !e.shiftKey && !e.altKey && !e.ctrlKey && !e.metaKey &&
+      activeChannelId && content.trim() === '' && attachments.length === 0
+    ) {
+      const messageId = findLastOwnEditableMessageId(activeChannelId, threadId);
+      if (messageId) {
+        e.preventDefault();
+        window.dispatchEvent(new CustomEvent('message:edit', { detail: { messageId } }));
+        return;
+      }
+    }
     if (e.key === 'Enter' && !e.shiftKey) {
       e.preventDefault();
       handleSend();
@@ -1426,11 +1438,12 @@ export function MessageInput({ threadId = null, allowText = true, forceMediaButt
     if (draftKey) applyAttachmentDraftPatch(draftKey, { uploadError: null });
     else setUploadError(null);
     try {
+      if (!uploadChannelId) throw new Error('Channel unavailable');
       const api = createApi();
       const form = new FormData();
       form.append('file', item.file);
-      if (uploadChannelId) form.append('channelId', uploadChannelId);
-      const res = await api.post('/api/uploads/chat', form, {
+      form.append('channelId', uploadChannelId);
+      const res = await api.post(`/api/uploads/chat?channelId=${encodeURIComponent(uploadChannelId)}`, form, {
         headers: { 'Content-Type': 'multipart/form-data' },
         onUploadProgress: (evt) => {
           const total = evt.total ?? item.file.size;
@@ -1450,7 +1463,7 @@ export function MessageInput({ threadId = null, allowText = true, forceMediaButt
       if (draftKey) applyAttachmentDraftUpdate(draftKey, updater);
       else setAttachments(updater);
     } catch (err) {
-      let msg = 'Upload failed';
+      let msg = err instanceof Error ? err.message : 'Upload failed';
       if (axios.isAxiosError(err)) {
         msg = err.response?.status === 413
           ? `File too large. Max upload size exceeded.`

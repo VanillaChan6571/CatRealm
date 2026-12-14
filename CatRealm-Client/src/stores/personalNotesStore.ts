@@ -41,15 +41,15 @@ interface PersonalNotesState {
   createNote: (
     title: string,
     body: string,
-    options?: { pin?: string; use2fa?: boolean }
+    options?: { pin?: string; use2fa?: boolean; totpCode?: string }
   ) => Promise<string | null>;
   updateNote: (
     id: string,
     title: string,
     body: string,
-    options?: { pin?: string; use2fa?: boolean; removeLock?: boolean }
-  ) => Promise<void>;
-  deleteNote: (id: string) => Promise<void>;
+    options?: { pin?: string; use2fa?: boolean; removeLock?: boolean; totpCode?: string }
+  ) => Promise<boolean>;
+  deleteNote: (id: string, options?: { totpCode?: string }) => Promise<boolean>;
   setActiveNote: (id: string | null) => void;
   clearError: () => void;
   reset: () => void;
@@ -170,6 +170,7 @@ export const usePersonalNotesStore = create<PersonalNotesState>((set, get) => ({
       const res = await api.post<{ id: string; createdAt: number; updatedAt: number }>(
         '/api/personal-notes',
         { title, encryptedContent, lockType, lockSalt },
+        options.totpCode ? { headers: { 'X-TOTP-Code': options.totpCode } } : undefined,
       );
 
       const newNote: PersonalNote = {
@@ -190,6 +191,7 @@ export const usePersonalNotesStore = create<PersonalNotesState>((set, get) => ({
   },
 
   updateNote: async (id, title, body, options = {}) => {
+    set({ error: null });
     const plaintext = JSON.stringify({ title, body, version: 1 });
 
     let encryptedContent: string;
@@ -209,7 +211,7 @@ export const usePersonalNotesStore = create<PersonalNotesState>((set, get) => ({
         lockSalt = result.salt;
       } else {
         const key = await getNotesKey();
-        if (!key) { set({ error: 'No encryption key available' }); return; }
+        if (!key) { set({ error: 'No encryption key available' }); return false; }
         encryptedContent = await encryptNoteContent(plaintext, key);
         if (options.removeLock) lockSalt = null;
       }
@@ -220,7 +222,7 @@ export const usePersonalNotesStore = create<PersonalNotesState>((set, get) => ({
         encryptedContent,
         ...(lockType !== undefined ? { lockType } : {}),
         ...(lockSalt !== undefined ? { lockSalt } : {}),
-      });
+      }, options.totpCode ? { headers: { 'X-TOTP-Code': options.totpCode } } : undefined);
 
       set((s) => ({
         notes: s.notes.map((n) =>
@@ -236,22 +238,28 @@ export const usePersonalNotesStore = create<PersonalNotesState>((set, get) => ({
         ),
       }));
       void get().fetchStorageInfo();
+      return true;
     } catch (err) {
       set({ error: extractErrorMessage(err, 'Failed to update note') });
+      return false;
     }
   },
 
-  deleteNote: async (id) => {
+  deleteNote: async (id, options = {}) => {
+    set({ error: null });
     try {
       const api = getApi();
-      await api.delete(`/api/personal-notes/${id}`);
+      await api.delete(`/api/personal-notes/${id}`,
+        options.totpCode ? { headers: { 'X-TOTP-Code': options.totpCode } } : undefined);
       set((s) => ({
         notes: s.notes.filter((n) => n.id !== id),
         activeNoteId: s.activeNoteId === id ? null : s.activeNoteId,
       }));
       void get().fetchStorageInfo();
+      return true;
     } catch (err) {
       set({ error: extractErrorMessage(err, 'Failed to delete note') });
+      return false;
     }
   },
 

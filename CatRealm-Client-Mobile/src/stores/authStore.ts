@@ -16,6 +16,7 @@ import type { User, ServerInfo } from '@/types';
 import {
   accountCentralDeviceSecretKey,
   accountDeviceDmPrivateKeyKey,
+  accountDeviceDmPqSeedKey,
   accountDeviceIdKey,
   accountDeviceNotificationPrivateKeyKey,
   accountServerUrlKey,
@@ -82,7 +83,9 @@ function profileNumber(profile: Record<string, unknown>, camel: string, snake?: 
 
 function normalizeProfilePatch(profile: Record<string, unknown>): Partial<User> {
   const status = profileString(profile, 'status');
+  const username = profileString(profile, 'username');
   return {
+    ...(username ? { username } : {}),
     avatar: profileString(profile, 'avatar') ?? null,
     banner: profileString(profile, 'banner') ?? null,
     bio: profileString(profile, 'bio') ?? null,
@@ -164,12 +167,12 @@ export interface AuthState {
   /** Add a central account (does not sign out first). Returns error string on failure. */
   addCentralAccount: (username: string, totpCode: string) => Promise<string | null>;
   /** Add a local account (does not sign out first). Returns error string on failure. */
-  addLocalAccount: (serverUrl: string, username: string, credential: string, method?: 'password' | 'totp') => Promise<string | null>;
+  addLocalAccount: (serverUrl: string, username: string, credential: string, method?: 'password' | 'totp', accountChoice?: 'local' | 'central_fallback') => Promise<string | null>;
   /** Remove a non-active saved account and its per-account SecureStore keys. */
   removeFromSavedAccounts: (userId: string) => Promise<void>;
 
   fetchServerInfo: (rawUrl: string) => Promise<void>;
-  localLogin: (username: string, credential: string, method?: 'password' | 'totp') => Promise<void>;
+  localLogin: (username: string, credential: string, method?: 'password' | 'totp', accountChoice?: 'local' | 'central_fallback') => Promise<void>;
   localRegister: (username: string, password: string) => Promise<void>;
   localTotpStart: (username: string) => Promise<{ enrollmentId: string; qrCode: string; manualCode: string } | null>;
   localTotpConfirm: (enrollmentId: string, code: string) => Promise<{ token: string; user: User; recoveryCodes: string[] } | null>;
@@ -406,6 +409,7 @@ export const useAuthStore = create<AuthState>((set, get) => ({
         secureStorage.remove(accountDeviceIdKey(currentUser.id)),
         secureStorage.remove(accountCentralDeviceSecretKey(currentUser.id)),
         secureStorage.remove(accountDeviceDmPrivateKeyKey(currentUser.id)),
+        secureStorage.remove(accountDeviceDmPqSeedKey(currentUser.id)),
         secureStorage.remove(accountDeviceNotificationPrivateKeyKey(currentUser.id)),
         ...(currentUser.accountType === 'central' ? [forgetCentralLoginDeviceCredentials(currentUser.username)] : []),
       );
@@ -445,7 +449,7 @@ export const useAuthStore = create<AuthState>((set, get) => ({
     }
   },
 
-  localLogin: async (username, credential, method = 'password') => {
+  localLogin: async (username, credential, method = 'password', accountChoice = 'local') => {
     set({ loading: true, error: null });
     const serverUrl = get().serverUrl;
     if (!serverUrl) {
@@ -455,7 +459,8 @@ export const useAuthStore = create<AuthState>((set, get) => ({
     try {
       const res = await axios.post<{ token: string; user: User }>(
         `${serverUrl}/api/auth/login`,
-        { username, method, ...(method === 'totp' ? { code: credential } : { password: credential }) },
+        { username, method, ...(accountChoice === 'central_fallback' ? { accountChoice } : {}),
+          ...(method === 'totp' ? { code: credential } : { password: credential }) },
         { headers: clientHeaders(), timeout: 15000 },
       );
       await get().setSession({ user: res.data.user, token: res.data.token, serverUrl });
@@ -723,7 +728,7 @@ export const useAuthStore = create<AuthState>((set, get) => ({
     }
   },
 
-  addLocalAccount: async (serverUrl, username, credential, method = 'password') => {
+  addLocalAccount: async (serverUrl, username, credential, method = 'password', accountChoice = 'local') => {
     const accounts = useSavedAccountsStore.getState().accounts;
     if (accounts.length >= 5) return 'You can only save up to 5 accounts.';
     const normalized = normalizeUrl(serverUrl);
@@ -731,7 +736,8 @@ export const useAuthStore = create<AuthState>((set, get) => ({
     try {
       const res = await axios.post<{ token: string; user: User }>(
         `${normalized}/api/auth/login`,
-        { username, method, ...(method === 'totp' ? { code: credential } : { password: credential }) },
+        { username, method, ...(accountChoice === 'central_fallback' ? { accountChoice } : {}),
+          ...(method === 'totp' ? { code: credential } : { password: credential }) },
         { headers: clientHeaders(), timeout: 15000 },
       );
       if (get().user?.accountType === 'central') {
@@ -773,6 +779,7 @@ export const useAuthStore = create<AuthState>((set, get) => ({
       secureStorage.remove(accountDeviceIdKey(userId)),
       secureStorage.remove(accountCentralDeviceSecretKey(userId)),
       secureStorage.remove(accountDeviceDmPrivateKeyKey(userId)),
+      secureStorage.remove(accountDeviceDmPqSeedKey(userId)),
       secureStorage.remove(accountDeviceNotificationPrivateKeyKey(userId)),
       ...(account?.accountType === 'central' ? [forgetCentralLoginDeviceCredentials(account.username)] : []),
     ]);

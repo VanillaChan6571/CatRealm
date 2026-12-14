@@ -17,6 +17,7 @@ export function DMKeyRecoveryPanel({ conversationId, otherUsername, onIncomingCh
   const userId = useAuthStore((state) => state.user?.id);
   const [state, setState] = useState<RecoveryState>({ incoming: null, outgoing: null });
   const [eligible, setEligible] = useState(false);
+  const [recoveryKeyVersion, setRecoveryKeyVersion] = useState<number | null>(null);
   const [manifest, setManifest] = useState<DMKeyManifest | null>(null);
   const [hasLocalKey, setHasLocalKey] = useState(false);
   const [selfApprovalUnavailable, setSelfApprovalUnavailable] = useState(false);
@@ -43,15 +44,28 @@ export function DMKeyRecoveryPanel({ conversationId, otherUsername, onIncomingCh
     setHasLocalKey(manifestResult.status === 'fulfilled' && manifestResult.value.activeKeyVersion != null
       ? Boolean(await getLocalConversationSecret(conversationId, manifestResult.value.activeKeyVersion))
       : false);
-    setEligible(manifestResult.status === 'fulfilled'
-      ? canRequestPeerKeyRecovery(manifestResult.value, userId, getLocalDeviceId())
-      : false);
+    if (manifestResult.status === 'fulfilled') {
+      const nextManifest = manifestResult.value;
+      const activeVersion = nextManifest.activeKeyVersion;
+      const deviceId = getLocalDeviceId();
+      const historicalVersion = activeVersion != null && nextManifest.activeSuite === 'v3' && nextManifest.activeProposalId
+        ? Array.from({ length: activeVersion - 1 }, (_, index) => index + 1)
+          .find((version) => canRequestPeerKeyRecovery(nextManifest, userId, deviceId, version))
+        : undefined;
+      const version = canRequestPeerKeyRecovery(nextManifest, userId, deviceId) ? activeVersion : historicalVersion ?? null;
+      setRecoveryKeyVersion(version);
+      setEligible(version != null);
+    } else {
+      setRecoveryKeyVersion(null);
+      setEligible(false);
+    }
   }, [conversationId, userId]);
 
   useEffect(() => {
     let alive = true;
     setState({ incoming: null, outgoing: null });
     setEligible(false);
+    setRecoveryKeyVersion(null);
     setManifest(null);
     setHasLocalKey(false);
     setSelfApprovalUnavailable(false);
@@ -117,7 +131,9 @@ export function DMKeyRecoveryPanel({ conversationId, otherUsername, onIncomingCh
   const request = (method: 'totp' | 'passkey') => run(async () => {
     await verifyFactor(method);
     assertActiveAccount();
-    await api.post(`/api/dms/conversations/${conversationId}/key-recovery`, { deviceId: getLocalDeviceId() });
+    await api.post(`/api/dms/conversations/${conversationId}/key-recovery`, {
+      deviceId: getLocalDeviceId(), ...(recoveryKeyVersion == null ? {} : { keyVersion: recoveryKeyVersion }),
+    });
   });
   const submitSurvivorProof = async (request: DMKeyRecoveryRequest) => {
     const proof = await createSurvivorTrustProof(request);
@@ -200,7 +216,8 @@ export function DMKeyRecoveryPanel({ conversationId, otherUsername, onIncomingCh
         </> : <p className="mt-2 text-text-secondary">{otherUsername} has no trusted copy of this DM key available for shared verification.</p>}
       </>}
     </> : state.outgoing ? <>
-      <strong>DM key recovery requested</strong>
+      <strong>{state.outgoing.keyVersion < (manifest?.activeKeyVersion ?? state.outgoing.keyVersion)
+        ? 'V2 history key recovery requested' : 'DM key recovery requested'}</strong>
       <p className="mt-1 text-text-secondary">{state.outgoing.mode === 'survivor-trust'
         ? `Waiting for ${otherUsername} to compare the shared DM key and approve this device. This request expires in 24 hours.`
         : `Waiting for ${otherUsername} to verify their identity and choose whether to share an encrypted copy of this DM key with this device. This request expires in 24 hours.`}</p>
@@ -208,7 +225,7 @@ export function DMKeyRecoveryPanel({ conversationId, otherUsername, onIncomingCh
     </> : state.incoming ? <>
       <strong className="text-red-300">{state.incoming.mode === 'survivor-trust'
         ? `${otherUsername} asks you to verify their device using this DM key`
-        : `${otherUsername} is requesting a copy of this DM key`}</strong>
+        : `${otherUsername} is requesting a copy of this ${state.incoming.keyVersion < (manifest?.activeKeyVersion ?? state.incoming.keyVersion) ? 'V2 history key' : 'DM key'}`}</strong>
       {state.incoming.status === 'pending' ? <>
         {state.incoming.mode === 'survivor-trust' && !state.incoming.survivorProofReady
           ? <p className="mt-1 text-text-secondary">Waiting for the other device to submit its DM key proof before you can review.</p>
@@ -246,8 +263,11 @@ export function DMKeyRecoveryPanel({ conversationId, otherUsername, onIncomingCh
         </div>
       </>}
     </> : <>
-      <strong>Request decrypt</strong>
-      <p className="mt-1 text-text-secondary">None of your trusted devices can decrypt this DM. You can ask {otherUsername} to verify their identity and share an encrypted copy with this device. Verify your identity first.</p>
+      <strong>{recoveryKeyVersion != null && recoveryKeyVersion < (manifest?.activeKeyVersion ?? recoveryKeyVersion)
+        ? 'Request V2 history key' : 'Request decrypt'}</strong>
+      <p className="mt-1 text-text-secondary">{recoveryKeyVersion != null && recoveryKeyVersion < (manifest?.activeKeyVersion ?? recoveryKeyVersion)
+        ? `This device can read new V3 messages but needs the old V2 key to read earlier history. Ask ${otherUsername} to approve an encrypted key copy.`
+        : `None of your trusted devices can decrypt this DM. You can ask ${otherUsername} to verify their identity and share an encrypted copy with this device. Verify your identity first.`}</p>
       <div className="mt-2 flex flex-wrap items-center gap-2">
         <input aria-label="2FA code for DM key recovery" inputMode="numeric" autoComplete="one-time-code" value={totp} onChange={(event) => setTotp(event.target.value)} maxLength={6} placeholder="6-digit 2FA code" className="rounded border border-border bg-bg-elevated px-2 py-1" />
         <button type="button" onClick={() => void request('totp')} disabled={busy} className="rounded bg-red-500/20 px-3 py-1">Request decrypt with 2FA</button>

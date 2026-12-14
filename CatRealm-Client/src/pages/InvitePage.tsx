@@ -93,9 +93,7 @@ export function InvitePage() {
       setAccepting(true);
       setError(null);
 
-      const response = await axios.post(`${AUTH_BASE}/api/invites/${code}/accept`);
-
-      const { serverUrl } = response.data;
+      const { serverUrl } = inviteData;
 
       // For central accounts: add server to list
       if (isCentral) {

@@ -15,26 +15,29 @@ export async function uploadChatFile(
   fileUri: string,
   mime: string,
   _name: string,
-  channelId?: string,
+  channelId: string,
   serverUrl?: string | null,
 ): Promise<UploadedAttachment> {
   const auth = useAuthStore.getState();
   const servers = useServerStore.getState();
   const activeServer = servers.activeServerId ? servers.byId(servers.activeServerId) : undefined;
-  const base = (serverUrl ?? activeServer?.url ?? auth.serverUrl ?? '').replace(/\/+$/, '');
+  const base = (auth.user?.accountType === 'central'
+    ? serverUrl ?? ''
+    : serverUrl ?? activeServer?.url ?? auth.serverUrl ?? '').replace(/\/+$/, '');
   if (!base) throw new Error('Realm unavailable');
+  if (!channelId) throw new Error('Channel unavailable');
   const targetServer = servers.servers.find((server) => server.url.replace(/\/+$/, '') === base);
   const authToken = auth.user?.accountType === 'central'
     ? targetServer?.token
     : auth.token;
   if (!authToken) throw new Error('Realm session unavailable');
 
-  const res = await FileSystem.uploadAsync(`${base}/api/uploads/chat`, fileUri, {
+  const res = await FileSystem.uploadAsync(`${base}/api/uploads/chat?channelId=${encodeURIComponent(channelId)}`, fileUri, {
     uploadType: FileSystem.FileSystemUploadType.MULTIPART,
     httpMethod: 'POST',
     fieldName: 'file',
     mimeType: mime,
-    parameters: channelId ? { channelId } : undefined,
+    parameters: { channelId },
     headers: {
       Authorization: `Bearer ${authToken}`,
       'X-CatRealm-Client': 'mobile',

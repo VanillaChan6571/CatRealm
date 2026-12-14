@@ -187,6 +187,10 @@ pub fn desktop_sources(app: &AppHandle, opts: Value) -> Value {
         };
         let include_screens = wants_type("screen");
         let include_windows = wants_type("window");
+        if opts.get("includeProcessNames").and_then(Value::as_bool) == Some(true) {
+            return windows_desktop_sources(app, include_screens, include_windows, true)
+                .unwrap_or_else(|| json!([]));
+        }
         let cache = DESKTOP_SOURCE_CACHE.get_or_init(|| Mutex::new(None));
         if let Some(entry) = cache.lock().unwrap().as_ref() {
             if entry.include_screens == include_screens
@@ -197,7 +201,7 @@ pub fn desktop_sources(app: &AppHandle, opts: Value) -> Value {
             }
         }
 
-        let sources = windows_desktop_sources(app, include_screens, include_windows)
+        let sources = windows_desktop_sources(app, include_screens, include_windows, false)
             .unwrap_or_else(|| json!([]));
         *cache.lock().unwrap() = Some(DesktopSourceCacheEntry {
             checked_at: Instant::now(),
@@ -443,7 +447,9 @@ fn windows_desktop_sources(
     app: &AppHandle,
     include_screens: bool,
     include_windows: bool,
+    include_process_names: bool,
 ) -> Option<Value> {
+    use std::collections::HashMap;
     use windows::core::BOOL;
     use windows::Win32::Foundation::{HWND, LPARAM};
     use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
@@ -455,6 +461,7 @@ fn windows_desktop_sources(
 
     struct WindowScan {
         sources: Vec<Value>,
+        process_names: Option<HashMap<u32, String>>,
         /// Sushi's main window stays shareable; its other windows don't.
         main_window: isize,
     }
@@ -465,7 +472,7 @@ fn windows_desktop_sources(
             || hwnd == unsafe { GetShellWindow() }
             || !unsafe { IsWindowVisible(hwnd) }.as_bool()
             // Minimized windows capture as black or a stale frame.
-            || unsafe { IsIconic(hwnd) }.as_bool()
+            || (scan.process_names.is_none() && unsafe { IsIconic(hwnd) }.as_bool())
             || unsafe { GetAncestor(hwnd, GA_ROOTOWNER) } != hwnd
         {
             return true.into();
@@ -510,12 +517,16 @@ fn windows_desktop_sources(
         if title.is_empty() {
             return true.into();
         }
-        scan.sources.push(json!({
+        let mut source = json!({
             "id": format!("window:{}:0", hwnd.0 as usize),
             "name": title,
             "thumbnail": Value::Null,
             "appIcon": Value::Null,
-        }));
+        });
+        if let Some(names) = &scan.process_names {
+            source["processName"] = json!(names.get(&process_id));
+        }
+        scan.sources.push(source);
         true.into()
     }
 
@@ -541,7 +552,18 @@ fn windows_desktop_sources(
             .get_webview_window("main")
             .and_then(|window| window.hwnd().ok())
             .map_or(0, |hwnd| hwnd.0 as isize);
-        let mut scan = WindowScan { sources, main_window };
+        let process_names = include_process_names.then(|| {
+            crate::windows_process::snapshot()
+                .unwrap_or_default()
+                .into_iter()
+                .map(|process| (process.pid, process.name))
+                .collect()
+        });
+        let mut scan = WindowScan {
+            sources,
+            process_names,
+            main_window,
+        };
         let data = LPARAM((&mut scan as *mut WindowScan) as isize);
         unsafe { EnumWindows(Some(collect_window), data) }.ok()?;
         sources = scan.sources;

@@ -3,6 +3,7 @@ import { useRouter } from 'expo-router';
 import { createApi } from '@/lib/api';
 import { useServerStore, type MobileServer } from '@/stores/serverStore';
 import { useChannelStore } from '@/stores/channelStore';
+import { captureAccountSession } from '@/lib/accountSession';
 import type { Category, Channel } from '@/types';
 
 /**
@@ -12,20 +13,39 @@ import type { Category, Channel } from '@/types';
 export function useOpenServer() {
   const router = useRouter();
   return useCallback(async (server: MobileServer) => {
-    let serverChannels = useServerStore.getState().channels[server.id] ?? [];
+    const session = captureAccountSession();
+    await useServerStore.getState().setActiveServer(server.id);
+    const state = useServerStore.getState();
+    if (!session.isSameSession() || state.activeServerId !== server.id
+      || state.realmChannelSyncPending === server.id || state.realmChannelSyncFailed === server.id) return;
+    const currentServer = state.byId(server.id);
+    if (!currentServer) return;
+    let serverChannels = state.channels[server.id] ?? [];
     if (serverChannels.length === 0) {
-      const api = createApi(server.url, server.token || undefined);
+      const api = createApi(currentServer.url, currentServer.token || undefined);
       const [channelsRes, categoriesRes] = await Promise.all([
         api.get<Channel[]>('/api/channels'),
         api.get<Category[]>('/api/categories'),
       ]);
+      const latest = useServerStore.getState();
+      if (!session.isSameSession() || latest.activeServerId !== server.id
+        || latest.realmChannelSyncPending === server.id || latest.realmChannelSyncFailed === server.id
+        || latest.byId(server.id)?.url !== currentServer.url
+        || latest.byId(server.id)?.token !== currentServer.token) return;
       serverChannels = channelsRes.data ?? [];
-      useServerStore.getState().setChannels(server.id, serverChannels);
-      useServerStore.getState().setCategories(server.id, categoriesRes.data ?? []);
+      latest.setChannels(server.id, serverChannels);
+      latest.setCategories(server.id, categoriesRes.data ?? []);
     }
 
-    await useServerStore.getState().setActiveServer(server.id);
+    const ready = useServerStore.getState();
+    if (!session.isSameSession() || ready.activeServerId !== server.id
+      || ready.realmChannelSyncPending === server.id || ready.realmChannelSyncFailed === server.id
+      || ready.byId(server.id)?.url !== currentServer.url
+      || ready.byId(server.id)?.token !== currentServer.token) return;
+
     const rememberedChannelId = useChannelStore.getState().lastChannelByServer[server.id] ?? null;
+    const verifiedRememberedChannelId = serverChannels.some((channel) => channel.id === rememberedChannelId)
+      ? rememberedChannelId : null;
     const firstChannelId =
       serverChannels
         .slice()
@@ -33,7 +53,7 @@ export function useOpenServer() {
         .find((channel) => channel.type !== 'voice')?.id ??
       serverChannels[0]?.id ??
       null;
-    const targetChannelId = rememberedChannelId || firstChannelId;
+    const targetChannelId = verifiedRememberedChannelId || firstChannelId;
     if (targetChannelId) {
       router.replace({
         pathname: '/server/[serverId]/channel/[channelId]',

@@ -55,7 +55,9 @@ export function UpdateBanner() {
               Auth Server has Updated the Recommend Version to {serverVersion} build. You&apos;re still running {clientVersion} build.
             </p>
             <p className="text-xs opacity-90">
-              Update &amp; Reload to get the latest features.
+              {isDesktopClient
+                ? 'Install the desktop app update to get the latest features.'
+                : 'Update & Reload to get the latest features.'}
             </p>
             {desktopActionMessage && (
               <p className="mt-1 text-xs text-white/90">
@@ -66,15 +68,6 @@ export function UpdateBanner() {
         </div>
 
         <div className="flex items-center gap-2 shrink-0">
-          {isDesktopClient && (
-            <button
-              onClick={() => void handleForceNextDesktopUpdate()}
-              disabled={desktopActionBusy}
-              className="px-3 py-1.5 text-xs font-medium text-white/80 hover:text-white transition-colors disabled:opacity-60"
-            >
-              {desktopActionBusy ? 'Queuing...' : 'Force Next Desktop Update'}
-            </button>
-          )}
           <button
             onClick={dismissBanner}
             className="px-3 py-1.5 text-xs font-medium text-white/80 hover:text-white transition-colors"
@@ -82,10 +75,11 @@ export function UpdateBanner() {
             Dismiss
           </button>
           <button
-            onClick={() => void forceReload()}
-            className="px-4 py-1.5 bg-white text-accent rounded font-medium text-sm hover:bg-white/90 transition-colors shadow-md"
+            onClick={() => void (isDesktopClient ? handleForceNextDesktopUpdate() : forceReload())}
+            disabled={desktopActionBusy}
+            className="px-4 py-1.5 bg-white text-accent rounded font-medium text-sm hover:bg-white/90 transition-colors shadow-md disabled:opacity-60"
           >
-            Update &amp; Reload
+            {isDesktopClient ? (desktopActionBusy ? 'Queuing...' : 'Update Desktop App') : 'Update & Reload'}
           </button>
         </div>
       </div>

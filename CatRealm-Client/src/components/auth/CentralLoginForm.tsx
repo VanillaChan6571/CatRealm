@@ -11,12 +11,13 @@ type CentralSession = { token: string; user: { id: string; username: string }; s
 
 type CentralLoginFormProps = {
   initialUsername?: string;
+  onUseRealmFallback?: () => void;
   // Switch mode: hand the new session back instead of replacing the current one,
   // so a failed or cancelled attempt leaves the signed-in account untouched.
   onSession?: (session: CentralSession) => void;
 };
 
-export function CentralLoginForm({ initialUsername = '', onSession }: CentralLoginFormProps = {}) {
+export function CentralLoginForm({ initialUsername = '', onSession, onUseRealmFallback }: CentralLoginFormProps = {}) {
   const [username, setUsername] = useState(initialUsername);
   const [totpCode, setTotpCode] = useState('');
   const [passkeyLoading, setPasskeyLoading] = useState(false);
@@ -188,6 +189,8 @@ export function CentralLoginForm({ initialUsername = '', onSession }: CentralLog
           <button type="button" className="text-xs text-accent hover:underline" onClick={cancelPasskeyLogin}>Cancel passkey login</button>
         </div>
       )}
+      {onUseRealmFallback && <button type="button" className="w-full text-center text-xs text-accent hover:underline"
+        onClick={onUseRealmFallback}>Central unavailable? Use your Realm-local fallback</button>}
     </form>
   );
 }

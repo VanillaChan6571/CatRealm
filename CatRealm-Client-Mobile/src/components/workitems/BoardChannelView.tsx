@@ -50,9 +50,11 @@ type Menu =
 interface Props {
   channel: Channel;
   serverUrl?: string | null;
+  /** Reports the settled column position so the parent can enable the Channels swipe at the left edge. */
+  onHorizontalScrollEnd?: (atLeftEdge: boolean) => void;
 }
 
-export function BoardChannelView({ channel, serverUrl }: Props) {
+export function BoardChannelView({ channel, serverUrl, onHorizontalScrollEnd }: Props) {
   const theme = useTheme();
   const { t } = useTranslation();
   const board = useWorkItemStore((s) => s.boards[channel.id] ?? EMPTY_BOARD);
@@ -280,6 +282,8 @@ export function BoardChannelView({ channel, serverUrl }: Props) {
         <FlatList
           horizontal
           style={{ flex: 1 }}
+          onScrollEndDrag={(e) => onHorizontalScrollEnd?.(e.nativeEvent.contentOffset.x <= 2)}
+          onMomentumScrollEnd={(e) => onHorizontalScrollEnd?.(e.nativeEvent.contentOffset.x <= 2)}
           onLayout={(e) => setBoardHeight(e.nativeEvent.layout.height)}
           data={columns}
           keyExtractor={(item) => (item === 'add' ? '__add' : item.id)}

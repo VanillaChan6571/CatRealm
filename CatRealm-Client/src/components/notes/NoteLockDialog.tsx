@@ -10,8 +10,8 @@ interface NoteLockDialogProps {
   currentTitle: string;
   currentBody: string;
   currentLockType: 'pin' | '2fa' | null;
-  /** Called after a successful lock change with the new PIN (if pin lock set) or null */
-  onLockChanged?: (newPin: string | null) => void;
+  /** Called after a successful lock change with the credential needed for saves. */
+  onLockChanged?: (newPin: string | null, totpCode?: string | null) => void;
 }
 
 type LockOption = 'none' | 'pin' | '2fa';
@@ -28,6 +28,7 @@ export function NoteLockDialog({
   const [selected, setSelected] = useState<LockOption>(currentLockType ?? 'none');
   const [pin, setPin] = useState('');
   const [confirmPin, setConfirmPin] = useState('');
+  const [totpCode, setTotpCode] = useState('');
   const [error, setError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
 
@@ -43,18 +44,28 @@ export function NoteLockDialog({
       if (pin.length < 4) { setError('PIN must be at least 4 characters.'); return; }
       if (pin !== confirmPin) { setError('PINs do not match.'); return; }
     }
+    const needsTotp = currentLockType === '2fa' || selected === '2fa';
+    if (needsTotp && !/^[0-9]{6}$/.test(totpCode.trim())) {
+      setError('Enter your 6-digit authenticator code.');
+      return;
+    }
 
     setSaving(true);
     try {
+      const code = needsTotp ? totpCode.trim() : undefined;
+      let saved = false;
       if (selected === 'none') {
-        await updateNote(noteId, currentTitle, currentBody, { removeLock: true });
-        onLockChanged?.(null);
+        saved = await updateNote(noteId, currentTitle, currentBody, { removeLock: true, totpCode: code });
+        if (!saved) { setError(usePersonalNotesStore.getState().error || 'Failed to update note lock.'); return; }
+        onLockChanged?.(null, null);
       } else if (selected === 'pin') {
-        await updateNote(noteId, currentTitle, currentBody, { pin });
-        onLockChanged?.(pin);
+        saved = await updateNote(noteId, currentTitle, currentBody, { pin, totpCode: code });
+        if (!saved) { setError(usePersonalNotesStore.getState().error || 'Failed to update note lock.'); return; }
+        onLockChanged?.(pin, null);
       } else {
-        await updateNote(noteId, currentTitle, currentBody, { use2fa: true });
-        onLockChanged?.(null);
+        saved = await updateNote(noteId, currentTitle, currentBody, { use2fa: true, totpCode: code });
+        if (!saved) { setError(usePersonalNotesStore.getState().error || 'Failed to update note lock.'); return; }
+        onLockChanged?.(null, code);
       }
       handleClose();
     } catch {
@@ -67,6 +78,7 @@ export function NoteLockDialog({
   function handleClose() {
     setPin('');
     setConfirmPin('');
+    setTotpCode('');
     setError(null);
     onClose();
   }
@@ -161,6 +173,22 @@ export function NoteLockDialog({
                   className="w-full px-3 py-2 text-sm bg-bg-input border border-border rounded-lg text-text-primary placeholder-text-muted focus:outline-none focus:ring-1 focus:ring-accent"
                 />
               </div>
+            </div>
+          )}
+
+          {(currentLockType === '2fa' || selected === '2fa') && (
+            <div className="mt-4">
+              <label className="block text-xs font-medium text-text-secondary mb-1">Authenticator code</label>
+              <input
+                type="text"
+                inputMode="numeric"
+                autoComplete="one-time-code"
+                value={totpCode}
+                onChange={(e) => { setTotpCode(e.target.value); setError(null); }}
+                maxLength={6}
+                placeholder="6-digit code"
+                className="w-full px-3 py-2 text-sm bg-bg-input border border-border rounded-lg text-text-primary placeholder:text-text-muted focus:outline-none focus:ring-1 focus:ring-accent"
+              />
             </div>
           )}
 

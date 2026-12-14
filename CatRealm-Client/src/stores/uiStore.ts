@@ -3,7 +3,6 @@ import { createJSONStorage, persist } from 'zustand/middleware';
 import type { RealtimeReconnectKind } from '../lib/realtimeReconnect';
 
 export type ConnectionStatus = 'connected' | 'reconnecting' | 'disconnected';
-export type FullscreenView = 'socialProfileEditor';
 
 export type RealtimeReconnectPrompt = {
   kind: RealtimeReconnectKind;
@@ -25,7 +24,6 @@ interface UIState {
   realmTrustPromptUrl: string | null;
   activeModal: string | null;
   modalData: unknown;
-  activeFullscreenView: FullscreenView | null;
   activeDrawer: string | null;
   createInviteModalOpen: boolean;
   voiceBarRetracted: boolean;
@@ -51,8 +49,6 @@ interface UIState {
   setRealmTrustPromptUrl: (url: string | null) => void;
   openModal: (name: string, data?: unknown) => void;
   closeModal: () => void;
-  openFullscreenView: (view: FullscreenView) => void;
-  closeFullscreenView: () => void;
   openDrawer: (name: string) => void;
   closeDrawer: () => void;
   setCreateInviteModalOpen: (open: boolean) => void;
@@ -84,7 +80,6 @@ export const useUIStore = create<UIState>()(
       realmTrustPromptUrl: null,
       activeModal: null,
       modalData: null,
-      activeFullscreenView: null,
       activeDrawer: null,
       createInviteModalOpen: false,
       voiceBarRetracted: false,
@@ -109,9 +104,6 @@ export const useUIStore = create<UIState>()(
       openModal: (activeModal, modalData = null) =>
         set({ activeModal, modalData, activeDrawer: null }),
       closeModal: () => set({ activeModal: null, modalData: null }),
-      openFullscreenView: (activeFullscreenView) =>
-        set({ activeFullscreenView, activeModal: null, modalData: null, activeDrawer: null }),
-      closeFullscreenView: () => set({ activeFullscreenView: null }),
       openDrawer: (activeDrawer) =>
         set({ activeDrawer, activeModal: null, modalData: null }),
       closeDrawer: () => set({ activeDrawer: null }),

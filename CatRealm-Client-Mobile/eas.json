@@ -7,20 +7,41 @@
     "development": {
       "developmentClient": true,
       "distribution": "internal",
+      "env": {
+        "EXPO_PUBLIC_DM_V3_INITIATE": "1"
+      },
       "ios": {
         "buildConfiguration": "Debug"
       }
     },
     "preview": {
       "distribution": "internal",
+      "env": {
+        "EXPO_PUBLIC_DM_V3_INITIATE": "1"
+      },
       "android": {
         "buildType": "apk"
       }
     },
     "production": {
       "autoIncrement": true,
+      "env": {
+        "EXPO_PUBLIC_DM_V3_INITIATE": "1"
+      },
       "ios": {
         "resourceClass": "m-medium"
+      }
+    },
+    "v3-testflight": {
+      "extends": "production",
+      "env": {
+        "EXPO_PUBLIC_DM_V3_INITIATE": "1"
+      }
+    },
+    "v3-open-testing": {
+      "extends": "production",
+      "env": {
+        "EXPO_PUBLIC_DM_V3_INITIATE": "1"
       }
     }
   },
@@ -35,12 +56,18 @@
         "track": "internal"
       }
     },
+    "v3-testflight": {
+      "extends": "production"
+    },
     "open-testing": {
       "extends": "production",
       "android": {
         "track": "beta",
         "releaseStatus": "completed"
       }
+    },
+    "v3-open-testing": {
+      "extends": "open-testing"
     }
   }
 }

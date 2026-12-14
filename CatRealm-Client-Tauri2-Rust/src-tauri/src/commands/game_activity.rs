@@ -1,6 +1,10 @@
 use crate::AppState;
+#[cfg(windows)]
+use crate::game_activity_catalog::GameActivityCatalog;
 use serde::Serialize;
 use serde_json::{json, Value};
+use std::fs::OpenOptions;
+use std::io::{ErrorKind, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use std::thread;
@@ -34,6 +38,8 @@ pub(crate) struct GameActivityService {
     enabled: AtomicBool,
     poller_running: AtomicBool,
     state: Mutex<GameActivityStateValue>,
+    #[cfg(windows)]
+    catalog: Mutex<GameActivityCatalog>,
 }
 
 impl GameActivityService {
@@ -42,6 +48,8 @@ impl GameActivityService {
         Self {
             enabled: AtomicBool::new(false),
             poller_running: AtomicBool::new(false),
+            #[cfg(windows)]
+            catalog: Mutex::new(GameActivityCatalog::default()),
             state: Mutex::new(GameActivityStateValue {
                 supported,
                 enabled: false,
@@ -68,6 +76,9 @@ impl GameActivityService {
 
     fn set_state(&self, patch: GameActivityStatePatch) -> Value {
         let mut state = self.state.lock().unwrap();
+        if patch.enabled == Some(true) && !self.enabled.load(Ordering::SeqCst) {
+            return serde_json::to_value(&*state).unwrap_or(Value::Null);
+        }
         if let Some(enabled) = patch.enabled {
             state.enabled = enabled;
         }
@@ -84,30 +95,22 @@ impl GameActivityService {
         serde_json::to_value(state.clone()).unwrap_or(Value::Null)
     }
 
-    fn refresh_once(&self) -> Value {
-        if !cfg!(target_os = "windows") {
-            return self.set_state(GameActivityStatePatch {
-                enabled: Some(false),
-                status: Some("unsupported"),
-                activity_set: true,
-                activity: None,
-                last_error_set: true,
-                last_error: None,
-            });
+    #[cfg(windows)]
+    fn refresh_once(&self, invalidate_catalog: bool) -> Value {
+        let mut catalog = self.catalog.lock().unwrap();
+        if invalidate_catalog {
+            catalog.invalidate();
         }
-
         if !self.enabled.load(Ordering::SeqCst) {
-            return self.set_state(GameActivityStatePatch {
-                enabled: Some(false),
-                status: Some("disabled"),
-                activity_set: true,
-                activity: None,
-                last_error_set: true,
-                last_error: None,
-            });
+            return self.state_value();
         }
 
-        match detect_windows_game_activity() {
+        catalog.refresh_if_due();
+        if !self.enabled.load(Ordering::SeqCst) {
+            return self.state_value();
+        }
+
+        match detect_windows_game_activity(&catalog) {
             Ok(activity) => self.set_state(GameActivityStatePatch {
                 enabled: Some(true),
                 status: Some(if activity.is_some() { "active" } else { "idle" }),
@@ -127,6 +130,11 @@ impl GameActivityService {
         }
     }
 
+    #[cfg(not(windows))]
+    fn refresh_once(&self, _invalidate_catalog: bool) -> Value {
+        self.state_value()
+    }
+
     fn ensure_poller(&self, app: AppHandle) {
         if self
             .poller_running
@@ -142,9 +150,12 @@ impl GameActivityService {
             let service = &app_state.game_activity;
             if !service.enabled.load(Ordering::SeqCst) {
                 service.poller_running.store(false, Ordering::SeqCst);
+                if service.enabled.load(Ordering::SeqCst) {
+                    service.ensure_poller(app.clone());
+                }
                 break;
             }
-            let state = service.refresh_once();
+            let state = service.refresh_once(false);
             let _ = app.emit("game-activity-state", state);
         });
     }
@@ -166,32 +177,64 @@ pub fn get_game_activity_state(state: State<AppState>) -> Value {
 }
 
 #[tauri::command]
-pub fn set_game_activity_enabled(app: AppHandle, state: State<AppState>, enabled: bool) -> Value {
+pub async fn save_game_process_json(app: AppHandle, games: Vec<Value>) -> Result<String, String> {
+    let downloads = app.path().download_dir().map_err(|error| error.to_string())?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let json = serde_json::to_vec_pretty(&games).map_err(|error| error.to_string())?;
+        let mut number = 1;
+        loop {
+            let filename = if number == 1 {
+                "catrealm-game-processes.json".to_owned()
+            } else {
+                format!("catrealm-game-processes ({number}).json")
+            };
+            let path = downloads.join(&filename);
+            match OpenOptions::new().write(true).create_new(true).open(&path) {
+                Ok(mut file) => {
+                    if let Err(error) = file.write_all(&json) {
+                        drop(file);
+                        let _ = std::fs::remove_file(&path);
+                        return Err(error.to_string());
+                    }
+                    return Ok(filename);
+                }
+                Err(error) if error.kind() == ErrorKind::AlreadyExists => number += 1,
+                Err(error) => return Err(error.to_string()),
+            }
+        }
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+#[tauri::command]
+pub async fn set_game_activity_enabled(app: AppHandle, enabled: bool) -> Result<Value, String> {
+    let state = app.state::<AppState>();
     state.settings.lock().unwrap().game_activity_enabled = enabled;
     state.save();
 
     if !cfg!(target_os = "windows") {
         state.game_activity.enabled.store(false, Ordering::SeqCst);
-        return state.game_activity.set_state(GameActivityStatePatch {
+        return Ok(state.game_activity.set_state(GameActivityStatePatch {
             enabled: Some(false),
             status: Some("unsupported"),
             activity_set: true,
             activity: None,
             last_error_set: true,
             last_error: None,
-        });
+        }));
     }
 
     state.game_activity.enabled.store(enabled, Ordering::SeqCst);
     if !enabled {
-        return state.game_activity.set_state(GameActivityStatePatch {
+        return Ok(state.game_activity.set_state(GameActivityStatePatch {
             enabled: Some(false),
             status: Some("disabled"),
             activity_set: true,
             activity: None,
             last_error_set: true,
             last_error: None,
-        });
+        }));
     }
 
     state.game_activity.set_state(GameActivityStatePatch {
@@ -202,90 +245,47 @@ pub fn set_game_activity_enabled(app: AppHandle, state: State<AppState>, enabled
         last_error_set: true,
         last_error: None,
     });
-    let next_state = state.game_activity.refresh_once();
     state.game_activity.ensure_poller(app.clone());
-    let _ = app.emit("game-activity-state", next_state.clone());
-    next_state
+    refresh_on_worker(app, false).await
 }
 
 #[tauri::command]
-pub fn invalidate_game_activity_catalog(state: State<AppState>) -> Value {
-    let detector_state = state.game_activity.refresh_once();
-    json!({ "ok": true, "state": detector_state })
+pub async fn invalidate_game_activity_catalog(app: AppHandle) -> Result<Value, String> {
+    let detector_state = refresh_on_worker(app, true).await?;
+    Ok(json!({ "ok": true, "state": detector_state }))
 }
 
-fn detect_windows_game_activity() -> Result<Option<GameActivity>, String> {
-    #[cfg(not(target_os = "windows"))]
-    {
-        Ok(None)
-    }
+async fn refresh_on_worker(app: AppHandle, invalidate_catalog: bool) -> Result<Value, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>().game_activity.refresh_once(invalidate_catalog);
+        let _ = app.emit("game-activity-state", &state);
+        state
+    })
+    .await
+    .map_err(|error| error.to_string())
+}
 
-    #[cfg(target_os = "windows")]
-    {
-        let mut matches = crate::windows_process::snapshot()?
-            .into_iter()
-            .filter_map(|process| {
-                let catalog_entry = catalog_lookup(&process.name)?;
-                Some(GameActivity {
-                    activity_type: "Playing",
-                    activity_text: catalog_entry.to_string(),
-                    activity_started_at: crate::windows_process::started_at(process.pid),
-                    process_name: process.name,
-                    process_id: process.pid,
-                })
+#[cfg(windows)]
+fn detect_windows_game_activity(catalog: &GameActivityCatalog) -> Result<Option<GameActivity>, String> {
+    let mut matches = crate::windows_process::snapshot()?
+        .into_iter()
+        .filter_map(|process| {
+            let catalog_entry = catalog.lookup(&process.name)?;
+            Some(GameActivity {
+                activity_type: "Playing",
+                activity_text: catalog_entry.to_owned(),
+                activity_started_at: crate::windows_process::started_at(process.pid),
+                process_name: process.name,
+                process_id: process.pid,
             })
-            .collect::<Vec<_>>();
+        })
+        .collect::<Vec<_>>();
 
-        matches.sort_by(|a, b| {
-            b.activity_started_at
-                .unwrap_or(0)
-                .cmp(&a.activity_started_at.unwrap_or(0))
-                .then_with(|| b.process_id.cmp(&a.process_id))
-        });
-        Ok(matches.into_iter().next())
-    }
-}
-
-#[cfg(any(target_os = "windows", test))]
-fn catalog_lookup(process_name: &str) -> Option<&'static str> {
-    let normalized = process_name.trim().to_ascii_lowercase();
-    GAME_CATALOG
-        .iter()
-        .find(|(name, _title)| *name == normalized)
-        .map(|(_name, title)| *title)
-}
-
-#[cfg(any(target_os = "windows", test))]
-const GAME_CATALOG: &[(&str, &str)] = &[
-    ("minecraft.exe", "Minecraft"),
-    ("javaw.exe", "Minecraft: Java Edition"),
-    ("robloxplayerbeta.exe", "Roblox"),
-    ("fortniteclient-win64-shipping.exe", "Fortnite"),
-    ("valorant-win64-shipping.exe", "VALORANT"),
-    ("league of legends.exe", "League of Legends"),
-    ("rocketleague.exe", "Rocket League"),
-    ("eldenring.exe", "Elden Ring"),
-    ("r5apex.exe", "Apex Legends"),
-    ("overwatch.exe", "Overwatch 2"),
-    ("cs2.exe", "Counter-Strike 2"),
-    ("gta5.exe", "Grand Theft Auto V"),
-    ("starrail.exe", "Honkai: Star Rail"),
-    ("genshinimpact.exe", "Genshin Impact"),
-    ("bh3.exe", "Honkai Impact 3rd"),
-    ("osu!.exe", "osu!"),
-    ("terraria.exe", "Terraria"),
-    ("stardew valley.exe", "Stardew Valley"),
-    ("palworld-win64-shipping.exe", "Palworld"),
-    ("helldivers2.exe", "HELLDIVERS 2"),
-];
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn game_catalog_lookup_is_case_insensitive() {
-        assert_eq!(catalog_lookup("CS2.EXE"), Some("Counter-Strike 2"));
-        assert_eq!(catalog_lookup("not-a-game.exe"), None);
-    }
+    matches.sort_by(|a, b| {
+        b.activity_started_at
+            .unwrap_or(0)
+            .cmp(&a.activity_started_at.unwrap_or(0))
+            .then_with(|| b.process_id.cmp(&a.process_id))
+    });
+    Ok(matches.into_iter().next())
 }

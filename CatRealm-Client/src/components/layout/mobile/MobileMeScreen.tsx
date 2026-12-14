@@ -85,7 +85,6 @@ export function MobileMeScreen({ onOpenNotes, onOpenFriends, onEditModeChange }:
   const updateUser = useAuthStore((s) => s.updateUser);
   const updateOnlineUser = usePresenceStore((s) => s.updateOnlineUser);
   const openModal = useUIStore((s) => s.openModal);
-  const openFullscreenView = useUIStore((s) => s.openFullscreenView);
 
   const [editing, setEditing] = useState(false);
   const [displayNameDraft, setDisplayNameDraft] = useState('');
@@ -435,7 +434,7 @@ export function MobileMeScreen({ onOpenNotes, onOpenFriends, onEditModeChange }:
               <div className="overflow-hidden rounded-2xl bg-bg-elevated border border-border/60 divide-y divide-border/50">
                 {isCentral && row(Users, t('nav.friends'), onOpenFriends)}
                 {row(BookText, t('nav.myNotes'), onOpenNotes)}
-                {row(UserPen, t('mobile.socialProfile'), () => openFullscreenView('socialProfileEditor'))}
+                {user && row(UserPen, t('mobile.socialProfile'), () => openModal('profileView', { userId: user.id }))}
                 {row(Shield, t('mobile.privacySummary'), () => openModal('privacySummary'))}
               </div>
 

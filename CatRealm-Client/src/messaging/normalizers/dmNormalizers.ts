@@ -99,6 +99,6 @@ export async function decodeDmMessageText(raw: unknown, conversationId: string):
   }
   const payload = JSON.parse(encryptedPayload) as { kid: number };
   const secret = await loadConversationSecretForCurrentDevice(conversationId, payload.kid);
-  if (!secret) throw new Error('No v2 DM key available for this device');
+  if (!secret) throw new Error('No DM key available for this device');
   return decryptDMV2(encryptedPayload, secret, conversationId);
 }

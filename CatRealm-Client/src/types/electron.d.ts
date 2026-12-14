@@ -229,14 +229,16 @@ declare global {
   };
   interface Window {
     electron?: {
-      showDesktopNotification?: (notification: { id: string; sourceKind: 'dm' | 'server'; sourceId: string; subsourceId?: string; title: string; body: string }) => Promise<{ ok: boolean }>;
-      dismissDesktopNotifications?: (target: { sourceKind: 'dm' | 'server'; sourceId: string; subsourceId?: string }) => Promise<{ ok: boolean }>;
-      onDesktopNotificationClick?: (callback: (target: { id: string; sourceKind: 'dm' | 'server'; sourceId: string; subsourceId?: string }) => void) => () => void;
+      platform: NodeJS.Platform;
+      showDesktopNotification?: (notification: { id: string; sourceKind: 'dm' | 'server' | 'group'; sourceId: string; subsourceId?: string; title: string; body: string }) => Promise<{ ok: boolean }>;
+      dismissDesktopNotifications?: (target: { sourceKind: 'dm' | 'server' | 'group'; sourceId: string; subsourceId?: string }) => Promise<{ ok: boolean }>;
+      onDesktopNotificationClick?: (callback: (target: { id: string; sourceKind: 'dm' | 'server' | 'group'; sourceId: string; subsourceId?: string }) => void) => () => void;
       getDesktopSources: (opts?: {
         types?: Array<'screen' | 'window'>;
         thumbnailSize?: { width: number; height: number };
         includeWindowThumbnails?: boolean;
-      }) => Promise<Array<{ id: string; name: string; thumbnail: string | null; appIcon: string | null }>>;
+        includeProcessNames?: boolean;
+      }) => Promise<Array<{ id: string; name: string; thumbnail: string | null; appIcon: string | null; processName?: string | null }>>;
       getDesktopAudioCaptureSupport: () => Promise<DesktopAudioCaptureSupport>;
       startAppAudioCapture: (opts: { sourceId?: string; processId?: number }) => Promise<
         | { ok: true; captureId: string; sampleRate: number; channels: number }
@@ -362,6 +364,7 @@ declare global {
         encoderBackend: ScreenShareVideoEncoderBackend;
       }) => Promise<ScreenShareVideoEncodingConfig>;
       getGameActivityState: () => Promise<DesktopGameActivityState>;
+      saveGameProcessJson?: (games: Array<{ title: string; processNames: string[]; steamAppId: number | null }>) => Promise<string>;
       setGameActivityEnabled: (enabled: boolean) => Promise<DesktopGameActivityState>;
       invalidateGameActivityCatalog: () => Promise<{ ok: boolean; state?: DesktopGameActivityState }>;
       quitApp: () => Promise<{ ok: boolean }>;

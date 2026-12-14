@@ -13,6 +13,7 @@ import { getNsfwSubtagLabels, shouldBlurAttachmentForNsfwTags } from '../../util
 import { useViewedChannels } from '../../hooks/useViewedChannels';
 import { useViewedPermissions } from '../../hooks/useViewedPermissions';
 import { Pin, PinOff } from 'lucide-react';
+import { attachmentThumbnailUrl } from '../../lib/attachmentThumbnail';
 
 type MediaBatchProps = { messages: Message[]; showHeader: boolean; highlightedMessageId?: string | null };
 
@@ -137,12 +138,11 @@ export const MediaBatch = memo(function MediaBatch({ messages, showHeader, highl
               className="flex flex-nowrap gap-2 overflow-x-auto pb-2 pr-6 scrollbar-thin"
             >
               {messages.map((msg) => {
-                const thumbnailUrl = msg.attachments?.find((att) => att.url === msg.attachment_url)?.thumbnailUrl
-                  ?? msg.attachments?.find((att) => att.url === msg.attachment_url)?.thumbnail_url
-                  ?? msg.attachments?.[0]?.thumbnailUrl
-                  ?? msg.attachments?.[0]?.thumbnail_url
-                  ?? null;
-                const imageSrc = enableImageThumbnailing && thumbnailUrl && serverUrl
+                const primaryAttachment = msg.attachments?.find((att) => att.url === msg.attachment_url) ?? msg.attachments?.[0];
+                const thumbnailUrl = attachmentThumbnailUrl(primaryAttachment, enableImageThumbnailing, {
+                  mime: msg.attachment_type, url: msg.attachment_url,
+                });
+                const imageSrc = thumbnailUrl && serverUrl
                   ? (thumbnailUrl.startsWith('http') ? thumbnailUrl : `${serverUrl}${thumbnailUrl}`)
                   : `${serverUrl}${msg.attachment_url}`;
                 const isPinned = !!pinnedIds?.has(msg.id);

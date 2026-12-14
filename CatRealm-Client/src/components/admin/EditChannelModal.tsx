@@ -14,6 +14,7 @@ import { MediaPolicySection, ThreadPolicySection } from './PolicySections';
 import { PERMISSIONS } from '../../utils/permissions';
 import type { Channel, Role } from '../../types';
 import { WebhookManager } from './WebhookManager';
+import { CategoryColorPicker } from './CategoryColorPicker';
 
 interface PermissionOverwrite {
   id?: string;
@@ -96,6 +97,8 @@ type DraftState = {
   type: Channel['type'];
   categoryId: string | null;
   allowDisplayName: boolean;
+  // Name colour override; null = the normal colour.
+  color: string | null;
   nsfw: boolean;
   slowmode: number;
   userLimit: number;
@@ -162,6 +165,7 @@ function buildInitialDraft(channel: Channel, settings?: ChannelSettingsResponse,
     type: channel.type ?? 'basic',
     categoryId: channel.category_id ?? null,
     allowDisplayName: /[A-Z\s]/.test(channel.name),
+    color: channel.color ?? null,
     nsfw: !!channel.nsfw,
     slowmode: settings?.slowmode ?? channel.slowmode ?? 0,
     userLimit: settings?.userLimit ?? settings?.user_limit ?? 0,
@@ -313,7 +317,7 @@ export function EditChannelModal() {
   const hasUnsavedChanges = useMemo(() => {
     if (!draft || !initialDraft) return false;
     if (draft.type === 'rules') {
-      return draft.name !== initialDraft.name;
+      return draft.name !== initialDraft.name || draft.color !== initialDraft.color;
     }
     const settingsChanged = (
       draft.name !== initialDraft.name
@@ -321,6 +325,7 @@ export function EditChannelModal() {
       || draft.type !== initialDraft.type
       || draft.categoryId !== initialDraft.categoryId
       || draft.allowDisplayName !== initialDraft.allowDisplayName
+      || draft.color !== initialDraft.color
       || draft.nsfw !== initialDraft.nsfw
       || draft.slowmode !== initialDraft.slowmode
       || draft.userLimit !== initialDraft.userLimit
@@ -672,6 +677,7 @@ export function EditChannelModal() {
         await api.patch(`/api/channels/${modalData.id}`, {
           name: draft.name.trim(),
           allowDisplayName: true,
+          color: draft.color,
         });
         await fetchChannels();
         setInitialDraft({
@@ -689,6 +695,7 @@ export function EditChannelModal() {
         type: draft.type,
         categoryId: draft.categoryId,
         allowDisplayName: draft.allowDisplayName,
+        color: draft.color,
         nsfw: draft.nsfw,
         ...(draft.type === 'forum' ? { forumLayout: draft.forumLayout } : {}),
       });
@@ -1146,6 +1153,16 @@ export function EditChannelModal() {
                 </div>
                   </>
                 )}
+
+                <CategoryColorPicker
+                  value={draft.color}
+                  onChange={(color) => setDraft({ ...draft, color })}
+                  previewName={`# ${draft.name.trim() || 'channel'}`}
+                  label="Name color"
+                  unsetLabel="Default"
+                  unsetColor="var(--color-text-secondary)"
+                  previewClassName="text-sm font-medium"
+                />
               </div>
 
             {draft.type === 'voice' && (

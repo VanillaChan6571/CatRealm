@@ -1,13 +1,13 @@
-// Keeps one full copy of the CatRealm Radio track in Cache Storage so repeat
-// listens play from disk instead of streaming ~230 MB from Central again.
-// Keyed by URL: renaming the track on Central makes clients fetch the new one,
-// and the stale entry is dropped when the new one is saved.
+// Keeps a full copy of each CatRealm Radio station's track in Cache Storage so
+// repeat listens play from disk instead of streaming it from Central again.
+// Keyed by URL: renaming a track on Central makes clients fetch the new one,
+// and entries that are no longer a station's track are dropped on save.
 export const RADIO_CACHE_NAME = 'catrealm-radio';
 
 // Caches that app-update hard reloads must leave alone (they hold no app assets).
 export const PRESERVED_CACHE_NAMES: ReadonlySet<string> = new Set([RADIO_CACHE_NAME]);
 
-let inFlight: Promise<boolean> | null = null;
+const inFlight = new Map<string, Promise<boolean>>();
 
 function hasCacheStorage(): boolean {
   return typeof caches !== 'undefined';
@@ -29,9 +29,13 @@ export async function getCachedRadioUrl(url: string): Promise<string | null> {
 }
 
 // Downloads the whole track once and saves it. Resolves true when it's saved.
-export function saveRadioTrack(url: string): Promise<boolean> {
+// `keep` lists every track still in use (the stations); anything else saved is
+// a stale copy and is removed.
+export function saveRadioTrack(url: string, keep: readonly string[] = [url]): Promise<boolean> {
   if (!hasCacheStorage()) return Promise.resolve(false);
-  inFlight ??= (async () => {
+  const pending = inFlight.get(url);
+  if (pending) return pending;
+  const job = (async () => {
     try {
       const cache = await caches.open(RADIO_CACHE_NAME);
       if (await cache.match(url)) return true;
@@ -40,17 +44,19 @@ export function saveRadioTrack(url: string): Promise<boolean> {
       if (res.status !== 200) return false;
       await cache.put(url, res);
       const keys = await cache.keys();
-      await Promise.all(keys.filter((req) => req.url !== url).map((req) => cache.delete(req)));
+      const wanted = new Set([url, ...keep]);
+      await Promise.all(keys.filter((req) => !wanted.has(req.url)).map((req) => cache.delete(req)));
       return true;
     } catch (err) {
       // Quota or network failure: keep streaming, try again next session.
       console.warn('[Radio] cache save failed:', err);
       return false;
     } finally {
-      inFlight = null;
+      inFlight.delete(url);
     }
   })();
-  return inFlight;
+  inFlight.set(url, job);
+  return job;
 }
 
 export async function getRadioCacheBytes(url: string): Promise<number | null> {

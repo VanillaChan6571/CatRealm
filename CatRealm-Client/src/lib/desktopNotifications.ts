@@ -2,7 +2,7 @@ import { parseDmContextText } from './dmContext';
 
 export type DesktopNotificationTarget = {
   id: string;
-  sourceKind: 'dm' | 'server';
+  sourceKind: 'dm' | 'server' | 'group';
   sourceId: string;
   subsourceId?: string;
 };
@@ -29,6 +29,7 @@ export function dismissDesktopNotifications(sourceKind: DesktopNotificationTarge
 
 export const DM_NOTIFICATION_FALLBACK_BODY = 'Sent you a message';
 export const SERVER_NOTIFICATION_FALLBACK_BODY = 'Sent a message';
+export const GROUP_NOTIFICATION_FALLBACK_BODY = 'New message';
 const DM_PREVIEW_WAIT_MS = 1500;
 const PREVIEW_MAX_LENGTH = 200;
 

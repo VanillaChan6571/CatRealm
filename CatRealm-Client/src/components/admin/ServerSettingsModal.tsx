@@ -1,9 +1,10 @@
-import { useEffect, useState } from 'react';
-import { X, Home, Shield, Users, Gavel, Download, Link as LinkIcon, SmilePlus, ChevronRight, ArrowLeft, Webhook, Sparkles, Clapperboard, ScrollText, Bot } from 'lucide-react';
+import { useCallback, useEffect, useState } from 'react';
+import { X, Home, Shield, ShieldCheck, Users, Gavel, Download, Link as LinkIcon, SmilePlus, ChevronRight, ArrowLeft, Webhook, Sparkles, Clapperboard, ScrollText, Bot } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import { useUIStore } from '../../stores/uiStore';
 import { useAuthStore } from '../../stores/authStore';
-import { PERMISSIONS, hasPermission } from '../../utils/permissions';
+import { hasPermissionKey } from '../../utils/permissions';
+import { AccountClaimSection } from './sections/AccountClaimSection';
 import { OverviewSection } from './sections/OverviewSection';
 import { RolesSection } from './sections/RolesSection';
 import { MembersSection } from './sections/MembersSection';
@@ -17,61 +18,77 @@ import { TheaterYouTubeCookiesSection } from './sections/TheaterYouTubeCookiesSe
 import { AuditLogSection } from './sections/AuditLogSection';
 import { BotsSection } from './sections/BotsSection';
 
-type Section = 'overview' | 'roles' | 'members' | 'moderation' | 'auditLog' | 'invites' | 'template' | 'expressions' | 'webhooks' | 'bots' | 'welcome' | 'theaterYoutubeCookies';
+type Section = 'accountClaim' | 'overview' | 'roles' | 'members' | 'moderation' | 'auditLog' | 'invites' | 'template' | 'expressions' | 'webhooks' | 'bots' | 'welcome' | 'theaterYoutubeCookies';
 
 export function ServerSettingsModal() {
   const { t } = useTranslation();
   const activeModal = useUIStore((s) => s.activeModal);
   const closeModal = useUIStore((s) => s.closeModal);
-  const [activeSection, setActiveSection] = useState<Section>('overview');
+  const [activeSection, setActiveSection] = useState<Section>('accountClaim');
   const user = useAuthStore((s) => s.user);
-  const canViewAuditLog = !!user?.isOwner || hasPermission(user?.permissions, PERMISSIONS.VIEW_AUDIT_LOG);
-  const canManageBots = !!user?.isOwner || hasPermission(user?.permissions, PERMISSIONS.MANAGE_BOTS);
+  const can = (key: string) => !user?.viewAsRole && (
+    !!user?.isOwner || user?.role === 'owner' || user?.role === 'admin'
+    || hasPermissionKey(user?.permissionKeys, key, user?.permissions)
+  );
+  // Each tab follows the read endpoint it opens. The server still enforces the
+  // permission; this keeps users from landing on a tab they cannot load.
+  const canManageServer = can('MANAGE_ROLES'); // Backend MANAGE_SERVER alias.
+  const canManageRoles = can('MANAGE_ROLES');
+  const canManageExpressions = can('MANAGE_CUSTOM_EMOTES') || can('MANAGE_CUSTOM_STICKERS');
+  const canViewAuditLog = can('VIEW_AUDIT_LOG');
+  const canManageBots = can('MANAGE_BOTS');
   const [welcomeEnabled, setWelcomeEnabled] = useState(false);
   // Mobile: 'nav' shows the section list, 'content' shows the selected section
   const [mobilePane, setMobilePane] = useState<'nav' | 'content'>('nav');
+
+  const navItems = [
+    { id: 'accountClaim' as Section, label: 'Account Claim', icon: ShieldCheck },
+    ...(canManageServer ? [{ id: 'overview' as Section, label: t('admin.navOverview'), icon: Home }] : []),
+    ...(canManageRoles ? [{ id: 'roles' as Section, label: t('admin.navRoles'), icon: Shield }] : []),
+    ...(canManageRoles ? [{ id: 'members' as Section, label: t('admin.navMembers'), icon: Users }] : []),
+    ...(canManageServer ? [{ id: 'moderation' as Section, label: t('admin.navModeration'), icon: Gavel }] : []),
+    ...(canViewAuditLog ? [{ id: 'auditLog' as Section, label: t('admin.navAuditLog'), icon: ScrollText }] : []),
+    ...(canManageServer ? [{ id: 'invites' as Section, label: t('admin.navInvites'), icon: LinkIcon }] : []),
+    ...(canManageExpressions ? [{ id: 'expressions' as Section, label: t('admin.navExpressions'), icon: SmilePlus }] : []),
+    ...(can('MANAGE_WEBHOOKS') ? [{ id: 'webhooks' as Section, label: t('admin.navWebhooks'), icon: Webhook }] : []),
+    ...(canManageBots ? [{ id: 'bots' as Section, label: t('admin.navBots'), icon: Bot }] : []),
+    ...(canManageServer ? [{ id: 'theaterYoutubeCookies' as Section, label: t('admin.navTheaterYT'), icon: Clapperboard }] : []),
+    ...(canManageServer ? [{ id: 'welcome' as Section, label: t('admin.navWelcome'), icon: Sparkles }] : []),
+    ...(canManageServer ? [{ id: 'template' as Section, label: t('admin.navTemplate'), icon: Download }] : []),
+  ];
+  const visibleSection = navItems.some((item) => item.id === activeSection) ? activeSection : 'accountClaim';
+  const handleClose = useCallback(() => {
+    setActiveSection('accountClaim');
+    setMobilePane('nav');
+    closeModal();
+  }, [closeModal]);
 
   useEffect(() => {
     if (activeModal !== 'adminSettings') return;
     const handleKeyDown = (event: KeyboardEvent) => {
       if (event.key === 'Escape') {
-        closeModal();
+        handleClose();
       }
     };
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [activeModal, closeModal]);
+  }, [activeModal, handleClose]);
 
   if (activeModal !== 'adminSettings') return null;
-
-  const navItems = [
-    { id: 'overview' as Section, label: t('admin.navOverview'), icon: Home },
-    { id: 'roles' as Section, label: t('admin.navRoles'), icon: Shield },
-    { id: 'members' as Section, label: t('admin.navMembers'), icon: Users },
-    { id: 'moderation' as Section, label: t('admin.navModeration'), icon: Gavel },
-    ...(canViewAuditLog ? [{ id: 'auditLog' as Section, label: t('admin.navAuditLog'), icon: ScrollText }] : []),
-    { id: 'invites' as Section, label: t('admin.navInvites'), icon: LinkIcon },
-    { id: 'expressions' as Section, label: t('admin.navExpressions'), icon: SmilePlus },
-    { id: 'webhooks' as Section, label: t('admin.navWebhooks'), icon: Webhook },
-    ...(canManageBots ? [{ id: 'bots' as Section, label: t('admin.navBots'), icon: Bot }] : []),
-    { id: 'theaterYoutubeCookies' as Section, label: t('admin.navTheaterYT'), icon: Clapperboard },
-    { id: 'welcome' as Section, label: t('admin.navWelcome'), icon: Sparkles },
-    { id: 'template' as Section, label: t('admin.navTemplate'), icon: Download },
-  ];
 
   const selectSection = (section: Section) => {
     setActiveSection(section);
     setMobilePane('content');
   };
 
-  const activeLabel = navItems.find((item) => item.id === activeSection)?.label ?? '';
+  const activeLabel = navItems.find((item) => item.id === visibleSection)?.label ?? '';
 
   return (
     <div
       className="fixed inset-0 z-50 flex md:items-center md:justify-center bg-black/80 modal-backdrop-in"
       onMouseDown={(event) => {
         if (event.target === event.currentTarget) {
-          closeModal();
+          handleClose();
         }
       }}
     >
@@ -91,7 +108,7 @@ export function ServerSettingsModal() {
             <h2 className="text-base font-bold text-gray-100">{t('admin.realmSettings')}</h2>
             {/* Close button visible on mobile nav pane */}
             <button
-              onClick={closeModal}
+              onClick={handleClose}
               className="md:hidden p-1.5 rounded-lg hover:bg-gray-700/50 text-gray-400 hover:text-gray-300 transition-colors"
               aria-label="Close"
             >
@@ -103,7 +120,7 @@ export function ServerSettingsModal() {
             <div className="space-y-0.5">
               {navItems.map((item) => {
                 const Icon = item.icon;
-                const isActive = activeSection === item.id;
+                const isActive = visibleSection === item.id;
 
                 return (
                   <button
@@ -156,7 +173,7 @@ export function ServerSettingsModal() {
             <h3 className="text-lg font-bold text-gray-100 flex-1 truncate">{activeLabel}</h3>
             {/* Close button on desktop */}
             <button
-              onClick={closeModal}
+              onClick={handleClose}
               className="p-1.5 rounded-lg hover:bg-gray-700/50 text-gray-400 hover:text-gray-300 transition-colors shrink-0"
               aria-label="Close"
             >
@@ -166,18 +183,19 @@ export function ServerSettingsModal() {
 
           {/* Scrollable Content */}
           <div className="flex-1 overflow-y-auto overflow-x-visible p-4 md:p-6">
-            {activeSection === 'overview' && <OverviewSection />}
-            {activeSection === 'roles' && <RolesSection />}
-            {activeSection === 'members' && <MembersSection />}
-            {activeSection === 'moderation' && <ModerationSection />}
-            {activeSection === 'auditLog' && canViewAuditLog && <AuditLogSection />}
-            {activeSection === 'invites' && <InvitesSection />}
-            {activeSection === 'expressions' && <ExpressionsSection />}
-            {activeSection === 'webhooks' && <WebhooksSection />}
-            {activeSection === 'bots' && canManageBots && <BotsSection />}
-            {activeSection === 'theaterYoutubeCookies' && <TheaterYouTubeCookiesSection />}
-            {activeSection === 'welcome' && <WelcomeBoardSection onStatusChange={setWelcomeEnabled} />}
-            {activeSection === 'template' && <TemplateImportSection />}
+            {visibleSection === 'accountClaim' && <AccountClaimSection />}
+            {visibleSection === 'overview' && canManageServer && <OverviewSection />}
+            {visibleSection === 'roles' && canManageRoles && <RolesSection />}
+            {visibleSection === 'members' && canManageRoles && <MembersSection />}
+            {visibleSection === 'moderation' && canManageServer && <ModerationSection />}
+            {visibleSection === 'auditLog' && canViewAuditLog && <AuditLogSection />}
+            {visibleSection === 'invites' && canManageServer && <InvitesSection />}
+            {visibleSection === 'expressions' && canManageExpressions && <ExpressionsSection />}
+            {visibleSection === 'webhooks' && can('MANAGE_WEBHOOKS') && <WebhooksSection />}
+            {visibleSection === 'bots' && canManageBots && <BotsSection />}
+            {visibleSection === 'theaterYoutubeCookies' && canManageServer && <TheaterYouTubeCookiesSection />}
+            {visibleSection === 'welcome' && canManageServer && <WelcomeBoardSection onStatusChange={setWelcomeEnabled} />}
+            {visibleSection === 'template' && canManageServer && <TemplateImportSection />}
           </div>
         </div>
       </div>

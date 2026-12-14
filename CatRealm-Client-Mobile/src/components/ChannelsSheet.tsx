@@ -131,6 +131,8 @@ export function ChannelsSheet() {
   const setOpen = useUIStore((s) => s.setChannelsSheetOpen);
 
   const activeServerId = useServerStore((s) => s.activeServerId);
+  const realmChannelSyncPending = useServerStore((s) => s.realmChannelSyncPending === s.activeServerId && !!s.activeServerId);
+  const realmChannelSyncFailed = useServerStore((s) => s.realmChannelSyncFailed === s.activeServerId && !!s.activeServerId);
   const activeServer = useServerStore((s) =>
     s.activeServerId ? s.byId(s.activeServerId) : undefined,
   );
@@ -493,7 +495,16 @@ export function ChannelsSheet() {
                 />
               )}
               {cachedBannerUrl && <View style={styles.headerScrim} />}
-              <View style={styles.headerContent}>
+              <Pressable
+                haptic
+                accessibilityLabel={`${activeServer?.name ?? t('servers.defaultServerName')} settings`}
+                onPress={() => {
+                  if (!activeServerId) return;
+                  setOpen(false);
+                  router.push({ pathname: '/server/[serverId]/settings', params: { serverId: activeServerId } });
+                }}
+                style={styles.headerContent}
+              >
                 <Text
                   variant="subtitle"
                   numberOfLines={1}
@@ -501,7 +512,7 @@ export function ChannelsSheet() {
                 >
                   {activeServer?.name ?? t('servers.defaultServerName')}
                 </Text>
-              </View>
+              </Pressable>
             </View>
 
             {/* Channel list */}
@@ -525,7 +536,16 @@ export function ChannelsSheet() {
               windowSize={7}
               ListEmptyComponent={
                 <View style={styles.empty}>
-                  <Text variant="bodySmall" color={theme.colors.text3}>{t('chat.noChannelsYet')}</Text>
+                  <Text variant="bodySmall" color={theme.colors.text3}>
+                    {realmChannelSyncFailed
+                      ? t('chat.realmChannelsVerifyFailed')
+                      : realmChannelSyncPending ? t('chat.realmChannelsChecking') : t('chat.noChannelsYet')}
+                  </Text>
+                  {realmChannelSyncFailed && activeServerId ? (
+                    <Pressable onPress={() => void useServerStore.getState().setActiveServer(activeServerId)}>
+                      <Text color={theme.colors.accent}>{t('joinServers.retry')}</Text>
+                    </Pressable>
+                  ) : null}
                 </View>
               }
             />

@@ -27,6 +27,7 @@ import { useNotificationStore } from '@/stores/notificationStore';
 import { useRealmUnreadStore } from '@/lib/realmReadState';
 import type { Category, Channel } from '@/types';
 import { useTopBarPadding } from '@/hooks/useTopBarPadding';
+import { captureAccountSession } from '@/lib/accountSession';
 
 type HubTabId = 'home' | 'servers' | 'chats' | 'discover' | 'me';
 
@@ -219,21 +220,31 @@ export function TopHubBar() {
  * Shared by the rail and the server drawer's realm picker.
  */
 export async function loadRealmChannels(server: MobileServer): Promise<Channel[]> {
-  const store = useServerStore.getState();
-  void store.setActiveServer(server.id);
-  const cached = store.channels[server.id] ?? [];
+  const session = captureAccountSession();
+  await useServerStore.getState().setActiveServer(server.id);
+  const state = useServerStore.getState();
+  if (!session.isSameSession() || state.activeServerId !== server.id
+    || state.realmChannelSyncPending === server.id || state.realmChannelSyncFailed === server.id) return [];
+  const currentServer = state.byId(server.id);
+  if (!currentServer) return [];
+  const cached = state.channels[server.id] ?? [];
   if (cached.length > 0) return cached;
   try {
-    const base = server.url.replace(/\/$/, '');
+    const base = currentServer.url.replace(/\/$/, '');
     const headers: Record<string, string> = { 'X-CatRealm-Client': 'mobile' };
-    if (server.token) headers.Authorization = `Bearer ${server.token}`;
+    if (currentServer.token) headers.Authorization = `Bearer ${currentServer.token}`;
     const [channelsRes, categoriesRes] = await Promise.all([
       axios.get<Channel[]>(`${base}/api/channels`, { headers, timeout: 10000 }),
       axios.get<Category[]>(`${base}/api/categories`, { headers, timeout: 10000 }),
     ]);
+    const latest = useServerStore.getState();
+    if (!session.isSameSession() || latest.activeServerId !== server.id
+      || latest.realmChannelSyncPending === server.id || latest.realmChannelSyncFailed === server.id
+      || latest.byId(server.id)?.url !== currentServer.url
+      || latest.byId(server.id)?.token !== currentServer.token) return [];
     const channels = channelsRes.data ?? [];
-    useServerStore.getState().setChannels(server.id, channels);
-    useServerStore.getState().setCategories(server.id, categoriesRes.data ?? []);
+    latest.setChannels(server.id, channels);
+    latest.setCategories(server.id, categoriesRes.data ?? []);
     return channels;
   } catch {
     // Channel fetch error is handled by the main server view
@@ -362,11 +373,18 @@ export function DrawerLeftRail({
   };
 
   const handleSelectServer = async (server: MobileServer) => {
+    const session = captureAccountSession();
     const wasAlreadyActive = activeServerId === server.id;
     const srvChannels = await loadRealmChannels(server);
+    const latest = useServerStore.getState();
+    if (!session.isSameSession() || latest.activeServerId !== server.id
+      || latest.realmChannelSyncPending === server.id || latest.realmChannelSyncFailed === server.id
+      || !latest.byId(server.id)) return;
 
     if (navigateOnSelect || wasAlreadyActive) {
       const rememberedChannelId = useChannelStore.getState().lastChannelByServer[server.id] ?? null;
+      const verifiedRememberedChannelId = srvChannels.some((channel) => channel.id === rememberedChannelId)
+        ? rememberedChannelId : null;
       const firstChannelId =
         srvChannels
           .slice()
@@ -374,7 +392,7 @@ export function DrawerLeftRail({
           .find((c) => c.type !== 'voice')?.id ??
         srvChannels[0]?.id ??
         null;
-      const targetChannelId = rememberedChannelId || firstChannelId;
+      const targetChannelId = verifiedRememberedChannelId || firstChannelId;
       if (targetChannelId) {
         onClose();
         router.replace({

@@ -1091,7 +1091,8 @@ export function ChatArea() {
   }
 
   if (isRealmRulesChannel(channel)) {
-    return <ServerRulesChannel />;
+    // Keyed by realm too: system channels can share an id across realms.
+    return <ServerRulesChannel key={`${serverUrl ?? ''}:${channel.id}`} />;
   }
 
   const showNsfwChannelGate =
@@ -1373,7 +1374,20 @@ function VoiceAudio({
 }
 
 function VoiceAnalyzer({ userId, stream, setSpeaking, disabled }: { userId: string; stream: MediaStream | null; setSpeaking: (userId: string, speaking: boolean) => void; disabled: boolean }) {
-  useVoiceActivity(userId, stream, setSpeaking, disabled, 'local');
+  // With the noise gate on, the stream is already gated at the user's
+  // sensitivity, so anything that gets through is their voice.
+  const gated = useSettingsStore((s) => s.noiseGateEnabled);
+  const setLocalSpeakingUserId = useVoiceStore((s) => s.setLocalSpeakingUserId);
+  // While this runs it owns the user's own speaking dot, so LiveKit's
+  // server-side active-speaker threshold can't switch it off mid-sentence.
+  useEffect(() => {
+    if (!stream) return;
+    setLocalSpeakingUserId(userId);
+    return () => {
+      if (useVoiceStore.getState().localSpeakingUserId === userId) setLocalSpeakingUserId(null);
+    };
+  }, [userId, stream, setLocalSpeakingUserId]);
+  useVoiceActivity(userId, stream, setSpeaking, disabled, 'local', gated);
   return null;
 }
 
@@ -1912,6 +1926,8 @@ function useVoiceActivity(
   setSpeaking: (userId: string, speaking: boolean) => void,
   disabled: boolean,
   mode: 'local' | 'remote' = 'remote',
+  // The stream has already passed the user's noise gate.
+  gated = false,
 ) {
   useEffect(() => {
     if (!stream) return;
@@ -1929,16 +1945,21 @@ function useVoiceActivity(
     analyser.smoothingTimeConstant = mode === 'local' ? 0.7 : 0.8;
     source.connect(analyser);
 
-    const data = new Uint8Array(analyser.frequencyBinCount);
+    // Float samples: 8-bit data rounds a quiet (-45 dB) voice down to silence.
+    const data = new Float32Array(analyser.fftSize);
     let raf = 0;
     let lastSpeaking = false;
     let ema = 0;
     let noiseFloor = 0;
     const alpha = mode === 'local' ? 0.5 : 0.35;
     const levelBoost = mode === 'local' ? 2.2 : 1;
-    const speakOn = mode === 'local' ? 0.0045 : 0.02;
-    const speakOff = mode === 'local' ? 0.0025 : 0.01;
-    const minAboveFrames = mode === 'local' ? 2 : 3;
+    // A gated stream is silent below the user's sensitivity, so a much lower
+    // bar follows their setting (even near -55 dB) instead of fighting it.
+    // The gate's output is near-silent once it closes (about -70 dB within half
+    // a second), so the dot can simply follow whether anything is coming through.
+    const speakOn = mode === 'local' ? (gated ? 0.0006 : 0.0045) : 0.02;
+    const speakOff = mode === 'local' ? (gated ? 0.0003 : 0.0025) : 0.01;
+    const minAboveFrames = mode === 'local' ? (gated ? 1 : 2) : 3;
     const minBelowFrames = mode === 'local' ? 4 : 6;
     let aboveCount = 0;
     let belowCount = 0;
@@ -1959,19 +1980,19 @@ function useVoiceActivity(
           audioCtx.resume().catch(() => {});
         }
       }
-      analyser.getByteTimeDomainData(data);
+      analyser.getFloatTimeDomainData(data);
       let sum = 0;
-      for (let i = 0; i < data.length; i++) {
-        const v = (data[i] - 128) / 128;
-        sum += v * v;
-      }
+      for (let i = 0; i < data.length; i++) sum += data[i] * data[i];
       const rawRms = Math.sqrt(sum / data.length);
-      if (mode === 'local') {
-        // Learn the baseline mic noise while idle so quiet hiss doesn't pin the ring on.
-        const floorAlpha = lastSpeaking ? 0.01 : 0.08;
-        noiseFloor = noiseFloor === 0 ? rawRms : floorAlpha * rawRms + (1 - floorAlpha) * noiseFloor;
+      // Ungated mics need a learned noise floor so hiss doesn't pin the dot on.
+      // A gated stream already removes everything below the user's threshold,
+      // and subtracting a floor there would eat their own voice.
+      const useNoiseFloor = mode === 'local' && !gated;
+      if (useNoiseFloor) {
+        // Learn only while idle, so a long sentence isn't mistaken for noise.
+        if (!lastSpeaking) noiseFloor = noiseFloor === 0 ? rawRms : 0.08 * rawRms + 0.92 * noiseFloor;
       }
-      const gatedRms = mode === 'local'
+      const gatedRms = useNoiseFloor
         ? Math.max(0, rawRms - noiseFloor * 1.15)
         : rawRms;
       const rms = gatedRms * levelBoost;
@@ -2000,7 +2021,7 @@ function useVoiceActivity(
       audioCtx.close().catch(() => {});
       setSpeaking(userId, false);
     };
-  }, [userId, stream, setSpeaking, disabled, mode]);
+  }, [userId, stream, setSpeaking, disabled, mode, gated]);
 }
 
 function CameraVideo({

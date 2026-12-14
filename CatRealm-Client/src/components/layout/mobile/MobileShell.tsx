@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
-import { ArrowLeft, Menu, Users, X } from 'lucide-react';
+import { ArrowLeft, ChevronDown, Menu, Users, X } from 'lucide-react';
 import { useServerStore } from '../../../stores/serverStore';
 import { useUIStore } from '../../../stores/uiStore';
 import { useDMStore } from '../../../stores/dmStore';
@@ -47,6 +47,7 @@ export function MobileShell({ homeTab, setHomeTab, roleViewBanner }: MobileShell
   const sidebarOpen = useUIStore((s) => s.sidebarOpen);
   const toggleSidebar = useUIStore((s) => s.toggleSidebar);
   const toggleMemberList = useUIStore((s) => s.toggleMemberList);
+  const openModal = useUIStore((s) => s.openModal);
   const showingChatList = useUIStore((s) => s.mobileNavOpen);
   const setShowingChatList = useUIStore((s) => s.setMobileNavOpen);
   const conversations = useDMStore((s) => s.conversations);
@@ -261,10 +262,15 @@ export function MobileShell({ homeTab, setHomeTab, roleViewBanner }: MobileShell
           </button>
           <button
             type="button"
-            onClick={() => setServerDrawerOpen(true)}
+            onClick={() => openModal('adminSettings')}
             className="flex-1 min-w-0 text-left text-[15px] font-semibold text-text-primary truncate"
+            title="Realm Settings"
           >
             {serverName}
+          </button>
+          <button type="button" onClick={() => setServerDrawerOpen(true)}
+            className="p-2 text-text-secondary hover:text-text-primary shrink-0" aria-label="Switch Realm">
+            <ChevronDown className="w-5 h-5" />
           </button>
           <button
             type="button"

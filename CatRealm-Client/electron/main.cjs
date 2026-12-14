@@ -1,10 +1,12 @@
 const { app, BrowserWindow, ipcMain, desktopCapturer, shell, powerMonitor, session, Tray, Menu, Notification, crashReporter, nativeImage, net, systemPreferences } = require('electron');
 const path = require('path');
 const fs = require('fs');
+const os = require('os');
 const http = require('http');
 const { spawn } = require('child_process');
 const { autoUpdater } = require('electron-updater');
 const { GameActivityService } = require('./gameActivityService.cjs');
+const { getWindowProcessNames, saveGameProcessJson } = require('./gameProcessIdentifier.cjs');
 const windowsAppAudioBridge = require('./windowsAppAudioBridge.cjs');
 const whipPublisherBridge = require('./whipPublisherBridge.cjs');
 const uploadCompressBridge = require('./uploadCompressBridge.cjs');
@@ -60,12 +62,14 @@ if (isDev && process.env.ELECTRON_REMOTE_DEBUG) {
   app.commandLine.appendSwitch('remote-allow-origins', '*');
 }
 const isWindows = process.platform === 'win32';
+const isMac = process.platform === 'darwin';
 // Give every CatRealm process (main + renderer/GPU/utility children + the native
 // capture/thumbnail helpers) the same Windows app identity, so they group under a
 // single "CatRealm" entry in Task Manager / the taskbar and notifications are
 // attributed to CatRealm. Matches `build.appId` in package.json. No-op off Windows.
 if (isWindows) app.setAppUserModelId('app.catrealm.client');
-const canAutoUpdate = !isDev && isWindows;
+const canAutoUpdate = !isDev && (isWindows || isMac);
+const UPDATE_UNSUPPORTED_MESSAGE = 'Desktop updates are only available on packaged Windows and macOS builds.';
 const gotSingleInstanceLock = app.requestSingleInstanceLock();
 const SAFE_UPDATE_CHANNEL_ID = /^[a-z0-9][a-z0-9._-]{0,63}$/;
 const STABLE_UPDATE_CHECK_INTERVAL_MS = 30 * 60 * 1000;
@@ -783,14 +787,23 @@ function getOpenOnStartupSettings() {
   }
 
   try {
-    const settings = app.getLoginItemSettings();
+    const settings = process.platform === 'win32' && !app.isPackaged
+      ? app.getLoginItemSettings({ path: process.execPath, args: [app.getAppPath()] })
+      : app.getLoginItemSettings();
+    const ownLaunchItem = process.platform === 'win32'
+      ? settings.launchItems?.find((item) => item.name === 'app.catrealm.client' && item.scope === 'user')
+      : null;
     return {
       supported: true,
-      enabled: !!settings.openAtLogin,
+      enabled: process.platform === 'win32'
+        ? !!settings.openAtLogin && (ownLaunchItem
+          ? !!ownLaunchItem.enabled
+          : !!settings.executableWillLaunchAtLogin)
+        : !!settings.openAtLogin,
     };
   } catch (error) {
     console.error('Failed to read startup settings:', error == null ? 'unknown' : error);
-    return { supported: true, enabled: false };
+    return { supported: true, enabled: false, ok: false, reason: 'read_failed' };
   }
 }
 
@@ -863,7 +876,7 @@ handleAppIpc('desktop-notification-show', async (event, payload) => {
   const win = BrowserWindow.fromWebContents(event.sender);
   if (!win || win.isDestroyed() || (win.isVisible() && !win.isMinimized() && win.isFocused())) return { ok: false };
   if (!Notification.isSupported() || !payload || typeof payload !== 'object') return { ok: false };
-  if (!['dm', 'server'].includes(payload.sourceKind)
+  if (!['dm', 'server', 'group'].includes(payload.sourceKind)
     || typeof payload.id !== 'string' || !payload.id || payload.id.length > 128
     || typeof payload.sourceId !== 'string' || !payload.sourceId || payload.sourceId.length > 2048
     || (payload.subsourceId != null && (typeof payload.subsourceId !== 'string' || payload.subsourceId.length > 128))
@@ -899,7 +912,7 @@ handleAppIpc('desktop-notification-show', async (event, payload) => {
 });
 
 handleAppIpc('desktop-notification-dismiss', (_event, target) => {
-  if (!target || !['dm', 'server'].includes(target.sourceKind) || typeof target.sourceId !== 'string') return { ok: false };
+  if (!target || !['dm', 'server', 'group'].includes(target.sourceKind) || typeof target.sourceId !== 'string') return { ok: false };
   dismissDesktopNotifications(target);
   return { ok: true };
 });
@@ -1385,7 +1398,7 @@ function withUpdateTimeout(promise, timeoutMs, message) {
 
 async function checkForUpdatesNow() {
   if (!canAutoUpdate) {
-    return { ok: false, reason: 'unsupported', message: 'Desktop updates are only available on packaged Windows builds.' };
+    return { ok: false, reason: 'unsupported', message: UPDATE_UNSUPPORTED_MESSAGE };
   }
 
   try {
@@ -1469,11 +1482,16 @@ function handleUpdateStall() {
   clearAndRetryUpdate({ auto: true }).catch(() => {});
 }
 
+function getPendingUpdateDirectory() {
+  // Match electron-updater's baseCachePath on each supported desktop OS.
+  const cacheRoot = isMac
+    ? path.join(os.homedir(), 'Library', 'Caches')
+    : process.env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local');
+  return path.join(cacheRoot, UPDATER_CACHE_DIR_NAME, 'pending');
+}
+
 async function clearPendingUpdateDownload() {
-  const localAppData = process.env.LOCALAPPDATA
-    || (process.env.APPDATA ? path.join(process.env.APPDATA, '..', 'Local') : null)
-    || app.getPath('userData');
-  const pendingDir = path.join(localAppData, UPDATER_CACHE_DIR_NAME, 'pending');
+  const pendingDir = getPendingUpdateDirectory();
   // On Windows the stalled temp file can stay briefly locked after cancel; retry.
   for (let attempt = 0; attempt < 3; attempt += 1) {
     try {
@@ -1492,7 +1510,7 @@ async function clearPendingUpdateDownload() {
 
 async function clearAndRetryUpdate({ auto = false } = {}) {
   if (!canAutoUpdate) {
-    return { ok: false, reason: 'unsupported', message: 'Desktop updates are only available on packaged Windows builds.' };
+    return { ok: false, reason: 'unsupported', message: UPDATE_UNSUPPORTED_MESSAGE };
   }
   if (clearAndRetryInFlight) {
     return { ok: false, reason: 'busy', message: 'A retry is already in progress.' };
@@ -2008,7 +2026,8 @@ handleAppIpc('desktop-sources', async (_event, opts) => {
   // nothing else asks for it.
   if (screenCaptureAccessStatus() !== 'granted') requestScreenCaptureAccessOnce();
   const types = opts?.types ?? ['screen', 'window'];
-  const includeWindowThumbnails = opts?.includeWindowThumbnails === true;
+  const includeProcessNames = opts?.includeProcessNames === true;
+  const includeWindowThumbnails = !includeProcessNames && opts?.includeWindowThumbnails === true;
   const sources = [];
 
   // Thumbnail capture is split by source type because the two use different native
@@ -2032,7 +2051,7 @@ handleAppIpc('desktop-sources', async (_event, opts) => {
     return dflt;
   };
   const screenThumb = sizeFor(process.env.CATREALM_THUMB_SCREEN, 150);
-  const windowThumb = sizeFor(process.env.CATREALM_THUMB_WINDOW, 0);
+  const windowThumb = includeProcessNames ? 0 : sizeFor(process.env.CATREALM_THUMB_WINDOW, 0);
 
   if (types.includes('screen')) {
     try {
@@ -2078,12 +2097,18 @@ handleAppIpc('desktop-sources', async (_event, opts) => {
   appendMainProcessVoiceDebug('electron', 'desktop-sources: getSources ok', {
     count: sources.length, screenThumb, windowThumb, windowThumbs: windowThumbs ? windowThumbs.size : null,
   });
+  const processNames = includeProcessNames && process.platform === 'win32'
+    ? await getWindowProcessNames(sources).catch(() => new Map())
+    : new Map();
   return sources.map((s) => {
     let thumbnail = s.thumbnail && !s.thumbnail.isEmpty() ? s.thumbnail.toDataURL() : null;
     if (!thumbnail && windowThumbs && windowThumbs.has(s.id)) {
       thumbnail = windowThumbs.get(s.id);
     }
-    return { id: s.id, name: s.name, thumbnail, appIcon: null };
+    return {
+      id: s.id, name: s.name, thumbnail, appIcon: null,
+      ...(includeProcessNames ? { processName: processNames.get(s.id) ?? null } : {}),
+    };
   });
 });
 
@@ -2353,6 +2378,7 @@ handleAppIpc('set-screen-share-video-encoding', async (_event, config) => {
   };
 });
 handleAppIpc('get-game-activity-state', async () => gameActivityService.getState());
+handleAppIpc('save-game-process-json', (_event, games) => saveGameProcessJson(app.getPath('downloads'), games));
 handleAppIpc('set-game-activity-enabled', async (_event, enabled) => gameActivityService.setEnabled(enabled));
 handleAppIpc('invalidate-game-activity-catalog', async () => {
   gameActivityService.invalidateCatalog();
@@ -2365,30 +2391,31 @@ handleAppIpc('quit-app', async () => {
 });
 handleAppIpc('install-update', async () => {
   if (!canAutoUpdate) {
-    return { ok: false, reason: 'unsupported', message: 'Desktop updates are only available on packaged Windows builds.' };
+    return { ok: false, reason: 'unsupported', message: UPDATE_UNSUPPORTED_MESSAGE };
   }
 
-  // Before installing, always check if there is an even newer update available.
-  // This prevents the "update chain" annoyance where a user updates to 1.0.1
-  // only to find 1.0.2 was already available while they were looking at the banner.
-  try {
-    const previousStatus = { ...updateStatus };
-    emitUpdateStatus({ ...updateStatus, state: 'checking' });
-    const result = await autoUpdater.checkForUpdates();
-    if (result && result.updateInfo.version !== updateStatus.version) {
-      // A newer version was found on the server than what we currently have ready.
-      // autoUpdater will start downloading it automatically (autoDownload=true).
-      return {
-        ok: false,
-        reason: 'newer_available',
-        message: `A newer version (${result.updateInfo.version}) was found and is being downloaded.`,
-      };
+  // Squirrel.Mac serves the downloaded ZIP through a short-lived local feed
+  // during quitAndInstall(). Rechecking here can disturb that ready feed and
+  // leave the app on its restart splash without ever quitting.
+  if (!isMac) {
+    // Avoid the "update chain" annoyance on platforms whose installers do
+    // not need the ready Mac feed preserved.
+    try {
+      const previousStatus = { ...updateStatus };
+      emitUpdateStatus({ ...updateStatus, state: 'checking' });
+      const result = await autoUpdater.checkForUpdates();
+      if (result && result.updateInfo.version !== updateStatus.version) {
+        return {
+          ok: false,
+          reason: 'newer_available',
+          message: `A newer version (${result.updateInfo.version}) was found and is being downloaded.`,
+        };
+      }
+      emitUpdateStatus(previousStatus);
+    } catch (err) {
+      // If the check fails, we might be offline. Proceed with what we have.
+      console.error('Pre-install update check failed:', err);
     }
-    // No newer update found, restore the previous status (which was 'downloaded')
-    emitUpdateStatus(previousStatus);
-  } catch (err) {
-    // If the check fails, we might be offline. Proceed with what we have if possible.
-    console.error('Pre-install update check failed:', err);
   }
 
   if (!updateDownloaded) {
@@ -2403,7 +2430,7 @@ handleAppIpc('install-update', async () => {
 
 handleAppIpc('queue-next-update-install', async () => {
   if (!canAutoUpdate) {
-    return { ok: false, reason: 'unsupported', message: 'Desktop updates are only available on packaged Windows builds.' };
+    return { ok: false, reason: 'unsupported', message: UPDATE_UNSUPPORTED_MESSAGE };
   }
   if (updateDownloaded) {
     try {
@@ -2436,7 +2463,7 @@ handleAppIpc('queue-next-update-install', async () => {
 
 handleAppIpc('downgrade-client', async () => {
   if (!canAutoUpdate) {
-    return { ok: false, reason: 'unsupported', message: 'Desktop updates are only available on packaged Windows builds.' };
+    return { ok: false, reason: 'unsupported', message: UPDATE_UNSUPPORTED_MESSAGE };
   }
   updateDownloaded = false;
   allowStableDowngradeOverride = true;

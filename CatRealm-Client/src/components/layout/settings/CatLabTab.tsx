@@ -1,9 +1,10 @@
-import { useState, useCallback, useEffect, useRef } from 'react';
+import { useState, useCallback, useEffect } from 'react';
 import { useTranslation } from 'react-i18next';
-import { Copy, Check, X } from 'lucide-react';
+import { Copy, Check } from 'lucide-react';
 import { writeClipboardText } from '../../../lib/clipboard';
 import { useMediaStore } from '../../../stores/mediaStore';
 import { useSettingsStore } from '../../../stores/settingsStore';
+import { ProcessIdentifier } from './ProcessIdentifier';
 import { ReactiveAvatarsPanel } from './ReactiveAvatarsPanel';
 import { TranslationPacksPanel } from './TranslationPacksPanel';
 import { clearTranslationCache, shutdownEngine } from '../../../lib/translation';
@@ -94,8 +95,8 @@ export function CatLabTab(props: CatLabTabProps) {
 
   const catLabTextPreview = useSettingsStore((s) => s.catLabTextPreview);
   const setCatLabTextPreview = useSettingsStore((s) => s.setCatLabTextPreview);
-  const catLabFullProfileButton = useSettingsStore((s) => s.catLabFullProfileButton);
-  const setCatLabFullProfileButton = useSettingsStore((s) => s.setCatLabFullProfileButton);
+  const catLabProfileTriptych = useSettingsStore((s) => s.catLabProfileTriptych);
+  const setCatLabProfileTriptych = useSettingsStore((s) => s.setCatLabProfileTriptych);
   const catLabAudioTracks = useSettingsStore((s) => s.catLabAudioTracks);
   const setCatLabAudioTracks = useSettingsStore((s) => s.setCatLabAudioTracks);
   const catLabAutoTranslate = useSettingsStore((s) => s.catLabAutoTranslate);
@@ -119,36 +120,6 @@ export function CatLabTab(props: CatLabTabProps) {
   const [portDraft, setPortDraft] = useState<string>(String(obsOverlayPort));
   const [copied, setCopied] = useState(false);
 
-  // ── Process Identifier ──────────────────────────────────────────────────
-  type WindowSource = { id: string; name: string; appIcon: string | null };
-  type IdentifiedGame = { processName: string; title: string; steamAppId: number | null };
-
-  const [windowSources, setWindowSources] = useState<WindowSource[]>([]);
-  const [windowSourcesLoading, setWindowSourcesLoading] = useState(false);
-  const [processNameInput, setProcessNameInput] = useState('');
-  const [gameTitleInput, setGameTitleInput] = useState('');
-  const [steamAppIdInput, setSteamAppIdInput] = useState('');
-  const [identifiedGames, setIdentifiedGames] = useState<IdentifiedGame[]>(() => {
-    try { return JSON.parse(localStorage.getItem('catrealm:process-identifier') ?? '[]'); } catch { return []; }
-  });
-  const windowSelectRef = useRef<HTMLSelectElement>(null);
-
-  const refreshWindowSources = useCallback(async () => {
-    if (!window.electron) return;
-    setWindowSourcesLoading(true);
-    try {
-      const sources = await window.electron.getDesktopSources({
-        types: ['window'],
-        thumbnailSize: { width: 1, height: 1 },
-      });
-      setWindowSources(sources.filter((s) => s.name?.trim()));
-    } catch {
-      // ignore
-    } finally {
-      setWindowSourcesLoading(false);
-    }
-  }, []);
-
   const [appMetrics, setAppMetrics] = useState<{ totalMB: number; privateTotalMB?: number; rows: Array<{ pid: number; type: string; name: string | null; memMB: number; privateMB?: number; cpu: number }> } | null>(null);
   const [metricsLoading, setMetricsLoading] = useState(false);
   const refreshAppMetrics = useCallback(async () => {
@@ -163,51 +134,6 @@ export function CatLabTab(props: CatLabTabProps) {
       setMetricsLoading(false);
     }
   }, []);
-
-  const handleWindowSelect = useCallback((e: React.ChangeEvent<HTMLSelectElement>) => {
-    const name = e.target.value;
-    if (name) setGameTitleInput(name);
-  }, []);
-
-  const handleAddToList = useCallback(() => {
-    const processName = processNameInput.trim();
-    const title = gameTitleInput.trim();
-    if (!processName || !title) return;
-    const steamId = steamAppIdInput.trim() ? (parseInt(steamAppIdInput.trim(), 10) || null) : null;
-    const next = [
-      ...identifiedGames.filter((g) => g.processName.toLowerCase() !== processName.toLowerCase()),
-      { processName, title, steamAppId: steamId },
-    ];
-    setIdentifiedGames(next);
-    localStorage.setItem('catrealm:process-identifier', JSON.stringify(next));
-    setProcessNameInput('');
-    setGameTitleInput('');
-    setSteamAppIdInput('');
-    if (windowSelectRef.current) windowSelectRef.current.value = '';
-  }, [processNameInput, gameTitleInput, steamAppIdInput, identifiedGames]);
-
-  const handleRemoveGame = useCallback((processName: string) => {
-    const next = identifiedGames.filter((g) => g.processName !== processName);
-    setIdentifiedGames(next);
-    localStorage.setItem('catrealm:process-identifier', JSON.stringify(next));
-  }, [identifiedGames]);
-
-  const handleExportJson = useCallback(() => {
-    const payload = identifiedGames.map((g) => ({
-      title: g.title,
-      processNames: [g.processName],
-      steamAppId: g.steamAppId ?? null,
-    }));
-    const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = 'catrealm-game-processes.json';
-    document.body.appendChild(a);
-    a.click();
-    document.body.removeChild(a);
-    URL.revokeObjectURL(url);
-  }, [identifiedGames]);
 
   const [loginStatuses, setLoginStatuses] = useState<Record<Platform, LoginStatus>>({
     youtube: 'checking',
@@ -314,17 +240,17 @@ export function CatLabTab(props: CatLabTabProps) {
 
       <div className="space-y-3">
         <div className="border-b border-border pb-2">
-          <h4 className="text-base font-semibold text-text-primary">Profile experiments</h4>
-          <p className="text-xs text-text-muted mt-0.5">Opt into profile surfaces that are still being tested.</p>
+          <h4 className="text-base font-semibold text-text-primary">Profile viewer</h4>
+          <p className="text-xs text-text-muted mt-0.5">Choose how full profiles appear.</p>
         </div>
         <div className="flex items-center justify-between gap-4 bg-bg-hover/30 p-4 rounded-lg">
           <div>
-            <p className="text-sm font-medium text-text-primary">View Full Profile button</p>
+            <p className="text-sm font-medium text-text-primary">Trio profile layout</p>
             <p className="text-xs text-text-muted mt-1">
-              Shows a Cat Lab action on server profiles that opens the Central full profile.
+              The main profile viewer, with three customizable screens. Turn it off to use the classic layout.
             </p>
           </div>
-          <Toggle checked={catLabFullProfileButton} onChange={setCatLabFullProfileButton} />
+          <Toggle checked={catLabProfileTriptych} onChange={setCatLabProfileTriptych} />
         </div>
       </div>
 
@@ -484,132 +410,7 @@ export function CatLabTab(props: CatLabTabProps) {
             ) : null}
           </div>
 
-          {/* Process Identifier */}
-          <div className="border-b border-border pb-2">
-            <h4 className="text-base font-semibold text-text-primary">{t('settingsContent.processIdentifier')}</h4>
-            <p className="text-xs text-text-muted mt-0.5">
-              {t('settingsContent.processIdentifierDesc')}
-            </p>
-          </div>
-          <div className="bg-bg-hover/30 p-4 rounded-lg space-y-3">
-
-            {/* Running windows dropdown */}
-            <div className="space-y-1">
-              <div className="flex items-center justify-between">
-                <label className="text-xs font-medium text-text-secondary">{t('settingsContent.runningWindows')}</label>
-                <button
-                  type="button"
-                  onClick={refreshWindowSources}
-                  disabled={windowSourcesLoading}
-                  className="text-xs text-accent hover:text-accent/80 disabled:opacity-50 transition-colors"
-                >
-                  {windowSourcesLoading ? t('common.refreshing') : `↺ ${t('common.refresh')}`}
-                </button>
-              </div>
-              <select
-                ref={windowSelectRef}
-                defaultValue=""
-                onChange={handleWindowSelect}
-                className="w-full bg-bg-input border border-border rounded px-3 py-2 text-sm text-text-primary focus:outline-none focus:border-accent"
-              >
-                <option value="" disabled>
-                  {windowSources.length > 0 ? t('settingsContent.selectWindow') : 'Click Refresh to list windows'}
-                </option>
-                {windowSources.map((s) => (
-                  <option key={s.id} value={s.name}>{s.name}</option>
-                ))}
-              </select>
-            </div>
-
-            {/* Process name */}
-            <div className="space-y-1">
-              <div className="flex items-center justify-between">
-                <label className="text-xs font-medium text-text-secondary">{t('settingsContent.processName')}</label>
-                {gameActivityState.status === 'active' && gameActivityState.activity?.processName && (
-                  <button
-                    type="button"
-                    onClick={() => setProcessNameInput(gameActivityState.activity!.processName!)}
-                    className="text-xs text-accent hover:text-accent/80 transition-colors"
-                  >
-                    {t('settingsContent.useDetected', { processName: gameActivityState.activity.processName })}
-                  </button>
-                )}
-              </div>
-              <input
-                type="text"
-                value={processNameInput}
-                onChange={(e) => setProcessNameInput(e.target.value)}
-                placeholder={t('settingsContent.processNamePlaceholder')}
-                className="w-full bg-bg-input border border-border rounded px-3 py-2 text-sm text-text-primary focus:outline-none focus:border-accent"
-              />
-            </div>
-
-            {/* Game title */}
-            <div className="space-y-1">
-              <label className="text-xs font-medium text-text-secondary">{t('settingsContent.gameTitle')}</label>
-              <input
-                type="text"
-                value={gameTitleInput}
-                onChange={(e) => setGameTitleInput(e.target.value)}
-                placeholder={t('settingsContent.gameTitlePlaceholder')}
-                className="w-full bg-bg-input border border-border rounded px-3 py-2 text-sm text-text-primary focus:outline-none focus:border-accent"
-              />
-            </div>
-
-            {/* Steam App ID */}
-            <div className="space-y-1">
-              <label className="text-xs font-medium text-text-secondary">
-                {t('settingsContent.steamAppId')} <span className="text-text-muted">{t('settingsContent.optional')}</span>
-              </label>
-              <input
-                type="number"
-                value={steamAppIdInput}
-                onChange={(e) => setSteamAppIdInput(e.target.value)}
-                placeholder={t('settingsContent.steamAppIdPlaceholder')}
-                className="w-full bg-bg-input border border-border rounded px-3 py-2 text-sm text-text-primary focus:outline-none focus:border-accent"
-              />
-            </div>
-
-            <button
-              type="button"
-              onClick={handleAddToList}
-              disabled={!processNameInput.trim() || !gameTitleInput.trim()}
-              className="px-4 py-2 rounded text-sm bg-accent text-white hover:bg-accent-hover disabled:opacity-40 disabled:cursor-not-allowed transition-colors"
-            >
-              {t('settingsContent.addToList')}
-            </button>
-          </div>
-
-          {/* Identified games list + export */}
-          {identifiedGames.length > 0 && (
-            <div className="space-y-2">
-              {identifiedGames.map((g) => (
-                <div key={g.processName} className="flex items-center gap-2 bg-bg-hover/20 px-3 py-2 rounded-lg text-sm">
-                  <span className="font-mono text-xs text-text-muted shrink-0">{g.processName}</span>
-                  <span className="text-text-muted shrink-0">→</span>
-                  <span className="text-text-primary truncate flex-1">{g.title}</span>
-                  {g.steamAppId != null && (
-                    <span className="text-xs text-text-muted shrink-0">#{g.steamAppId}</span>
-                  )}
-                  <button
-                    type="button"
-                    onClick={() => handleRemoveGame(g.processName)}
-                    title={t('common.remove')}
-                    className="text-text-muted hover:text-danger shrink-0 transition-colors leading-none"
-                  >
-                    <X className="h-4 w-4" />
-                  </button>
-                </div>
-              ))}
-              <button
-                type="button"
-                onClick={handleExportJson}
-                className="w-full py-2 rounded text-sm border border-accent/50 text-accent hover:bg-accent/10 transition-colors"
-              >
-                {t('settingsContent.exportGameLibraryJson')}
-              </button>
-            </div>
-          )}
+          <ProcessIdentifier activity={gameActivityState.activity} />
 
           <div className="border-b border-border pb-2">
             <h4 className="text-base font-semibold text-text-primary">{t('settingsContent.embeddingLogin')}</h4>

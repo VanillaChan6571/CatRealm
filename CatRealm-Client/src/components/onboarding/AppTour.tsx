@@ -7,6 +7,8 @@ import { useSettingsStore, type AppLanguage } from '../../stores/settingsStore';
 import { markAccountAppTourDone, markDeviceSeenAppTour, useAppTourStore } from '../../lib/appTour';
 import { Button } from '../ui/Button';
 import { TOUR_STEPS, type TourStep } from './tourSteps';
+import { TourGuide } from './TourGuide';
+import { GUIDE_WIDTH, preloadChibiPoses, useTypewriter } from './guideAssets';
 
 const CARD_WIDTH = 320;
 const GAP = 14;
@@ -70,6 +72,9 @@ export function AppTour() {
   const [card, setCard] = useState<HTMLDivElement | null>(null);
   const [cardHeight, setCardHeight] = useState(180);
   const moving = useRef(false);
+  // Whether the current step's onEnter actually clicked something (it may not
+  // exist in this layout, e.g. Home on a local-account client).
+  const enterClicked = useRef(false);
 
   const [wasOpen, setWasOpen] = useState(false);
   if (open !== wasOpen) {
@@ -79,6 +84,17 @@ export function AppTour() {
 
   const step: TourStep | undefined = TOUR_STEPS[index];
   const isLast = index === TOUR_STEPS.length - 1;
+  const layout = isCentral ? 'central' : 'local';
+  const inLayout = useCallback((s: TourStep) => !s.layout || s.layout === layout, [layout]);
+  const layoutSteps = TOUR_STEPS.filter(inLayout);
+  const progress = (layoutSteps.indexOf(TOUR_STEPS[index]) + 1) / layoutSteps.length;
+  const bodyText = step ? t(`appTour.steps.${index}.body`, { defaultValue: step.body }) : '';
+  // She "says" each step: the body types out, and a click on it finishes the line.
+  const speech = useTypewriter(bodyText, `${index}:${language}`);
+
+  useEffect(() => {
+    if (open) preloadChibiPoses();
+  }, [open]);
 
   const finish = useCallback(() => {
     if (userId) markDeviceSeenAppTour(userId);
@@ -92,12 +108,16 @@ export function AppTour() {
     if (moving.current) return;
     moving.current = true;
     try {
+      // Only right after this step clicked something, or the user opened
+      // Settings, can the next spot still be mounting; then allow one shared
+      // ANCHOR_WAIT_MS, never a wait per skipped step.
+      const current = TOUR_STEPS[index];
+      const mayStillMount = dir === 1 && (!!current?.waitFor || enterClicked.current);
+      const deadline = mayStillMount ? Date.now() + ANCHOR_WAIT_MS : 0;
       let i = index + dir;
       while (i >= 0 && i < TOUR_STEPS.length) {
         const candidate = TOUR_STEPS[i];
-        const previous = TOUR_STEPS[i - dir];
-        const mayStillMount = dir === 1 && !!previous && (!!previous.waitFor || typeof previous.onEnter === 'object');
-        if (!candidate.target || await waitForAnchor(candidate.target, mayStillMount ? ANCHOR_WAIT_MS : 0)) break;
+        if (inLayout(candidate) && (!candidate.target || await waitForAnchor(candidate.target, Math.max(0, deadline - Date.now())))) break;
         i += dir;
       }
       if (i >= TOUR_STEPS.length) finish();
@@ -105,15 +125,18 @@ export function AppTour() {
     } finally {
       moving.current = false;
     }
-  }, [index, finish]);
+  }, [index, finish, inLayout]);
 
   // Step side effects: navigate for the user, or clear the way.
   useEffect(() => {
+    enterClicked.current = false;
     if (!open || !step?.onEnter) return;
     if (step.onEnter === 'closeModal') {
       if (useUIStore.getState().activeModal) useUIStore.getState().closeModal();
     } else {
-      document.querySelector<HTMLElement>(`[data-tour="${step.onEnter.click}"]`)?.click();
+      const el = document.querySelector<HTMLElement>(`[data-tour="${step.onEnter.click}"]`);
+      el?.click();
+      enterClicked.current = !!el;
     }
   }, [open, step]);
 
@@ -162,6 +185,14 @@ export function AppTour() {
 
   const hole = step.target ? rect : null;
   const { left, top } = cardPosition(hole, cardHeight);
+  // The guide stands on the far side of the card from the highlighted spot, so
+  // she faces and points across the bubble at it; failing room, the other side.
+  const fitsGuide = (side: 'left' | 'right') => (side === 'left'
+    ? left - GUIDE_WIDTH >= 0
+    : left + CARD_WIDTH + GUIDE_WIDTH <= window.innerWidth);
+  const preferredSide: 'left' | 'right' = hole && left >= hole.right ? 'right' : 'left';
+  const otherSide: 'left' | 'right' = preferredSide === 'left' ? 'right' : 'left';
+  const guideSide = fitsGuide(preferredSide) ? preferredSide : fitsGuide(otherSide) ? otherSide : null;
   const box = hole && {
     left: hole.left - PAD,
     top: hole.top - PAD,
@@ -194,17 +225,37 @@ export function AppTour() {
         className="absolute rounded-xl border border-yellow-400/60 bg-bg-elevated shadow-2xl p-4 transition-all duration-300 ease-out pointer-events-auto"
         style={{ left, top, width: CARD_WIDTH }}
       >
+        {guideSide && (
+          <>
+            <TourGuide pose={step.pose ?? 'present'} side={guideSide} talking={!speech.done} />
+            {/* Speech-bubble tail toward her. */}
+            <span
+              aria-hidden="true"
+              className={`absolute bottom-8 h-3 w-3 rotate-45 border-yellow-400/60 bg-bg-elevated ${guideSide === 'left' ? '-left-[7px] border-b border-l' : '-right-[7px] border-r border-t'}`}
+            />
+          </>
+        )}
         <div className="h-1 rounded-full bg-bg-input overflow-hidden" aria-hidden>
           <div
             className="h-full bg-yellow-400 transition-all duration-300"
-            style={{ width: `${((index + 1) / TOUR_STEPS.length) * 100}%` }}
+            style={{ width: `${progress * 100}%` }}
           />
         </div>
-        <h3 className="mt-3 text-base font-semibold text-text-primary">
+        {guideSide && (
+          <p className="mt-3 text-[11px] font-semibold uppercase tracking-[0.12em] text-yellow-400">
+            {t('appTour.guideName')}
+          </p>
+        )}
+        <h3 className={`${guideSide ? 'mt-0.5' : 'mt-3'} text-base font-semibold text-text-primary`}>
           {t(`appTour.steps.${index}.title`, { defaultValue: step.title })}
         </h3>
-        <p className="mt-1.5 text-sm text-text-secondary leading-relaxed">
-          {t(`appTour.steps.${index}.body`, { defaultValue: step.body })}
+        <p className="mt-1.5 text-sm text-text-secondary leading-relaxed" onClick={speech.finish}>
+          {/* The unspoken rest stays in place (invisible) so the card doesn't grow as she talks. */}
+          <span aria-hidden="true">
+            {speech.visible}
+            <span className="invisible">{bodyText.slice(speech.visible.length)}</span>
+          </span>
+          <span className="sr-only">{bodyText}</span>
         </p>
         {index === 0 && (
           <label className="mt-3 flex items-center gap-2 text-xs text-text-muted">

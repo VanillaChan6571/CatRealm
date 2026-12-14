@@ -30,6 +30,9 @@ export function TheaterChatPanel({ serverId, channelId }: { serverId: string; ch
   const localToken = useAuthStore((s) => s.token);
   const server = useServerStore((s) => s.byId(serverId));
   const channel = useServerStore((s) => s.channels[serverId]?.find((c) => c.id === channelId));
+  const activeServerId = useServerStore((s) => s.activeServerId);
+  const realmChannelSyncPending = useServerStore((s) => s.realmChannelSyncPending);
+  const realmChannelSyncFailed = useServerStore((s) => s.realmChannelSyncFailed);
   const realmUser = useTheaterStore((s) => s.realmUser);
   const serverUrl = account?.accountType === 'central' ? server?.url : localUrl;
   const token = account?.accountType === 'central' ? server?.token : localToken;
@@ -45,7 +48,9 @@ export function TheaterChatPanel({ serverId, channelId }: { serverId: string; ch
   const bottomInset = useSharedValue(0);
   const lookup = useExpressionLookup(serverUrl);
   const owner = !!(realmUser?.isOwner || realmUser?.role === 'owner');
-  const canRead = owner || hasChannelPermissionKey(realmUser?.permissionKeys, channel?.effective_permission_keys, 'READ_CHAT_HISTORY', realmUser?.permissions, channel?.effective_permissions);
+  const realmReady = account?.accountType !== 'central' || (activeServerId === serverId && !!channel
+    && realmChannelSyncPending !== serverId && realmChannelSyncFailed !== serverId);
+  const canRead = realmReady && (owner || hasChannelPermissionKey(realmUser?.permissionKeys, channel?.effective_permission_keys, 'READ_CHAT_HISTORY', realmUser?.permissions, channel?.effective_permissions));
   const canSend = canRead && (owner
     || hasChannelPermissionKey(realmUser?.permissionKeys, channel?.effective_permission_keys, 'SEND_MESSAGES', realmUser?.permissions, channel?.effective_permissions));
   const rows = useMemo(() => messages.filter((m) => !m.thread_id && !blocked.has(m.user_id)).slice().reverse(), [messages, blocked]);
@@ -80,13 +85,14 @@ export function TheaterChatPanel({ serverId, channelId }: { serverId: string; ch
 
   const send = (content = draft, attachments: UploadedComposerAttachment[] = []) => {
     const socket = serverUrl ? getSocket(serverUrl) : null;
-    if (!socket?.connected) { setSendError('Chat is disconnected. Reconnect and try again.'); return; }
-    if (!canSend || (!content.trim() && !attachments.length)) return;
+    if (!socket?.connected) { setSendError('Chat is disconnected. Reconnect and try again.'); return false; }
+    if (!canSend || (!content.trim() && !attachments.length)) return false;
     socket.emit('message:send', {
       channelId, content, attachments: attachments.map((a) => ({ url: a.url, mime: a.mime, size: a.size, thumbnailUrl: a.thumbnailUrl })),
       nsfwTags: attachments.some((a) => a.isNsfw) ? ['nsfw'] : [],
     });
     setDraft(''); setSendError(null);
+    return true;
   };
 
   return <View testID="theater-chat-panel" style={styles.root}>

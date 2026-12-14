@@ -14,6 +14,8 @@ import { DMCallStatusPanel } from './DMCallStatusPanel';
 import { CallDockedControlBar } from './CallDockedControlBar';
 import { DesktopUpdateBanner } from '../ui/DesktopUpdateBanner';
 import { RadioStatusPanel } from './RadioStatusPanel';
+import { RadioWheel } from './RadioWheel';
+import { SnowLayer } from './SnowLayer';
 import { useRadioStore } from '../../lib/catRealmRadio';
 import { Radio } from 'lucide-react';
 import { SettingsLogoutButton } from './SettingsLogoutButton';
@@ -41,8 +43,9 @@ export function UserProfileBar({
   const theaterMicEnabled = useTheaterStore((s) => s.micEnabled);
   const theaterSelfDeafened = useTheaterStore((s) => s.selfDeafened);
   const radioStatus = useRadioStore((s) => s.status);
-  const toggleRadio = useRadioStore((s) => s.toggle);
+  const [radioWheelOpen, setRadioWheelOpen] = useState(false);
   const radioOn = radioStatus === 'playing' || radioStatus === 'loading';
+  const radioSnow = useRadioStore((s) => s.snow);
   const avatarBase = user?.accountType === 'central' ? AUTH_BASE : serverUrl;
   const bannerSrc = resolveAvatarUrl(user?.banner, avatarBase, user?.accountType);
   const [failedBanner, setFailedBanner] = useState<string | null>(null);
@@ -137,13 +140,16 @@ export function UserProfileBar({
       </button>
       <button
         type="button"
-        onClick={toggleRadio}
+        onClick={() => setRadioWheelOpen(true)}
         className={`transition-colors shrink-0 p-1 ${radioOn ? 'text-accent hover:text-accent-hover' : 'text-text-muted hover:text-text-primary'}`}
-        title={radioOn ? 'Stop CatRealm Radio' : 'Play CatRealm Radio'}
-        aria-pressed={radioOn}
+        title="CatRealm Radio stations"
+        aria-haspopup="dialog"
+        aria-expanded={radioWheelOpen}
       >
         <Radio size={16} />
       </button>
+      <RadioWheel open={radioWheelOpen} onClose={() => setRadioWheelOpen(false)} />
+      <SnowLayer active={radioSnow && radioOn} />
       <SettingsLogoutButton />
       </div>
     </div>

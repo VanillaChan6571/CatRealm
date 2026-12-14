@@ -77,9 +77,15 @@ interface MessageState {
 
 // ── Optimistic send ("ghost message") plumbing ───────────────────────────────
 // A sent message is rendered immediately as a ghost (status: 'sending') and
-// reconciled when the server echoes it back. If no echo arrives within the
-// timeout, it flips to 'failed' so the user can retry or dismiss it.
-const OPTIMISTIC_SEND_TIMEOUT_MS = 12_000;
+// reconciled when the server echoes it back. The server's ack decides the rest:
+// a rejection flips it to 'failed' (retry is safe — nothing was stored); no
+// answer within the timeout flips it to 'unconfirmed' — the original may still
+// land, so a retry resends with the SAME nonce, which the realm dedupes
+// (src/lib/sendNonceCache.js) and answers with the original message.
+const OPTIMISTIC_SEND_TIMEOUT_MS = 15_000;
+// After an ok ack, how long to wait for the message:new echo before settling
+// the ghost as confirmed on its own (the echo can be missed across a reconnect).
+const OPTIMISTIC_ECHO_GRACE_MS = 5_000;
 const OPTIMISTIC_MATCH_WINDOW_SEC = 120;
 const SNAPSHOT_MESSAGES_PER_CONVERSATION = 200;
 
@@ -164,6 +170,26 @@ function findOptimisticMatchIndex(list: Message[], message: Message): number {
   return -1;
 }
 
+/**
+ * The newest confirmed message the current user can edit in a channel (or
+ * thread) — the target of the composer's ArrowUp "edit last message" shortcut.
+ */
+export function findLastOwnEditableMessageId(channelId: string, threadId?: string | null): string | null {
+  const selfId = selfServerUserId();
+  if (!selfId) return null;
+  const state = useMessageStore.getState();
+  const list = threadId ? state.messagesByThread[threadId] : state.messagesByChannel[channelId];
+  if (!list) return null;
+  for (let i = list.length - 1; i >= 0; i--) {
+    const m = list[i];
+    if (m.user_id !== selfId || m.status || m.scheduled_at) continue;
+    if (m.message_type && m.message_type !== 'user') continue;
+    if (!threadId && m.thread_id) continue;
+    return m.id;
+  }
+  return null;
+}
+
 function buildOptimisticMessage(nonce: string, args: OptimisticSendArgs): Message {
   const { user, serverUrl } = useAuthStore.getState();
   // Pre-resolve to an absolute avatar URL so the ghost renders correctly for
@@ -203,9 +229,13 @@ function buildOptimisticMessage(nonce: string, args: OptimisticSendArgs): Messag
   };
 }
 
-function emitSend(nonce: string, args: OptimisticSendArgs): boolean {
+type SendAck = { status?: string; error?: string; messageId?: string };
+
+function emitSend(nonce: string, args: OptimisticSendArgs, onAck: (ack: SendAck | undefined) => void): boolean {
   const socket = getSocket();
-  if (!socket) return false;
+  // Never let socket.io buffer a send while offline: it would flush on reconnect
+  // after the ghost had already timed out, and a manual retry would duplicate it.
+  if (!socket?.connected) return false;
   socket.emit('message:send', {
     channelId: args.channelId,
     content: args.content,
@@ -217,7 +247,7 @@ function emitSend(nonce: string, args: OptimisticSendArgs): boolean {
     voice_expires_at: args.voiceExpiresAt ?? null,
     scheduled_at: null,
     client_nonce: nonce,
-  });
+  }, onAck);
   return true;
 }
 
@@ -282,9 +312,30 @@ export const useMessageStore = create<MessageState>((set, get) => {
       nonce,
       setTimeout(() => {
         pendingSendTimers.delete(nonce);
-        patchOptimistic(nonce, { status: 'failed' });
+        patchOptimistic(nonce, { status: 'unconfirmed' });
       }, OPTIMISTIC_SEND_TIMEOUT_MS)
     );
+  };
+
+  // Emit (with ack) and arm the timeout; returns false when nothing was sent.
+  const dispatchSend = (nonce: string, args: OptimisticSendArgs): boolean => {
+    const sent = emitSend(nonce, args, (ack) => {
+      const timer = pendingSendTimers.get(nonce);
+      if (timer) clearTimeout(timer);
+      pendingSendTimers.delete(nonce);
+      if (ack?.status === 'ok') {
+        pendingSendArgs.delete(nonce);
+        // Stored. Usually message:new has already replaced the ghost; if not,
+        // give it the real id now (so edit/up-arrow target the right message)
+        // and settle it shortly if the echo never shows up.
+        if (ack.messageId) patchOptimistic(nonce, { id: ack.messageId });
+        setTimeout(() => patchOptimistic(nonce, { status: undefined }), OPTIMISTIC_ECHO_GRACE_MS);
+      } else {
+        patchOptimistic(nonce, { status: 'failed' });
+      }
+    });
+    if (sent) armFailureTimer(nonce);
+    return sent;
   };
 
   const startOptimisticSend = (nonce: string, args: OptimisticSendArgs): void => {
@@ -301,9 +352,7 @@ export const useMessageStore = create<MessageState>((set, get) => {
         return { messagesByChannel: { ...s.messagesByChannel, [args.channelId]: [...list, optimistic] } };
       });
     }
-    if (emitSend(nonce, args)) {
-      armFailureTimer(nonce);
-    } else {
+    if (!dispatchSend(nonce, args)) {
       // No live socket — fail immediately so the user can retry once reconnected.
       patchOptimistic(nonce, { status: 'failed' });
     }
@@ -517,9 +566,7 @@ export const useMessageStore = create<MessageState>((set, get) => {
       return;
     }
     patchOptimistic(nonce, { status: 'sending' });
-    if (emitSend(nonce, args)) {
-      armFailureTimer(nonce);
-    } else {
+    if (!dispatchSend(nonce, args)) {
       patchOptimistic(nonce, { status: 'failed' });
     }
   },

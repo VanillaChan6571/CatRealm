@@ -1,6 +1,7 @@
 const { contextBridge, ipcRenderer } = require('electron');
 
 if (process.isMainFrame) contextBridge.exposeInMainWorld('electron', {
+  platform: process.platform,
   showDesktopNotification: (notification) => ipcRenderer.invoke('desktop-notification-show', notification),
   dismissDesktopNotifications: (target) => ipcRenderer.invoke('desktop-notification-dismiss', target),
   onDesktopNotificationClick: (callback) => {
@@ -92,6 +93,7 @@ if (process.isMainFrame) contextBridge.exposeInMainWorld('electron', {
   getScreenShareVideoEncoding: () => ipcRenderer.invoke('get-screen-share-video-encoding'),
   setScreenShareVideoEncoding: (config) => ipcRenderer.invoke('set-screen-share-video-encoding', config),
   getGameActivityState: () => ipcRenderer.invoke('get-game-activity-state'),
+  saveGameProcessJson: (games) => ipcRenderer.invoke('save-game-process-json', games),
   setGameActivityEnabled: (enabled) => ipcRenderer.invoke('set-game-activity-enabled', enabled),
   invalidateGameActivityCatalog: () => ipcRenderer.invoke('invalidate-game-activity-catalog'),
   quitApp: () => ipcRenderer.invoke('quit-app'),

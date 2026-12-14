@@ -3,6 +3,7 @@ import { createApi } from '../lib/api';
 import { createAuthenticatedApi } from '../lib/authApi';
 import { useAuthStore } from './authStore';
 import { normalizeAllowedDomains } from '../utils/domainAllowlist';
+import { decodeToken } from '../utils/token';
 
 type ContentSocialPrefsResponse = {
   allowNsfw?: boolean;
@@ -23,6 +24,8 @@ interface ContentSocialState {
   loadPrefs: () => Promise<void>;
 }
 
+let prefsRequestSeq = 0;
+
 export const useContentSocialStore = create<ContentSocialState>((set) => ({
   // Default to permissive until server prefs are loaded.
   allowNsfw: true,
@@ -32,7 +35,8 @@ export const useContentSocialStore = create<ContentSocialState>((set) => ({
   customAllowedDomains: [],
   loaded: false,
 
-  setPrefs: (prefs) =>
+  setPrefs: (prefs) => {
+    prefsRequestSeq += 1;
     set((state) => ({
       ...state,
       allowNsfw: prefs.allowNsfw ?? state.allowNsfw,
@@ -43,9 +47,11 @@ export const useContentSocialStore = create<ContentSocialState>((set) => ({
         ? normalizeAllowedDomains(prefs.customAllowedDomains)
         : state.customAllowedDomains,
       loaded: true,
-    })),
+    }));
+  },
 
   loadPrefs: async () => {
+    const request = ++prefsRequestSeq;
     const authState = useAuthStore.getState();
     if (!authState.serverUrl && authState.user?.accountType !== 'central') return;
     try {
@@ -54,6 +60,14 @@ export const useContentSocialStore = create<ContentSocialState>((set) => ({
         ? createApi()
         : (authState.user?.accountType === 'central' ? createAuthenticatedApi() : createApi());
       const res = await api.get<ContentSocialPrefsResponse>('/api/profile/content-social-preferences');
+      const currentAuth = useAuthStore.getState();
+      const oldSid = authState.token ? decodeToken(authState.token)?.sid : null;
+      const currentSid = currentAuth.token ? decodeToken(currentAuth.token)?.sid : null;
+      if (request !== prefsRequestSeq || currentAuth.serverUrl !== authState.serverUrl
+        || currentAuth.user?.id !== authState.user?.id
+        || currentAuth.user?.accountType !== authState.user?.accountType
+        || currentAuth.syncKey !== authState.syncKey
+        || (oldSid && currentSid ? oldSid !== currentSid : currentAuth.token !== authState.token)) return;
       const data = res.data || {};
       set({
         allowNsfw: !!data.allowNsfw,

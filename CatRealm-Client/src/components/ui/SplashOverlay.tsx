@@ -2,12 +2,16 @@ interface SplashOverlayProps {
   visible: boolean;
   message?: string;
   backgroundColor?: string;
+  actionLabel?: string;
+  onAction?: () => void;
 }
 
 export function SplashOverlay({
   visible,
   message,
   backgroundColor = '#7c5cff',
+  actionLabel,
+  onAction,
 }: SplashOverlayProps) {
   return (
     <div
@@ -43,10 +47,31 @@ export function SplashOverlay({
             fontWeight: 500,
             margin: 0,
             letterSpacing: '0.02em',
+            maxWidth: 560,
+            padding: '0 24px',
+            textAlign: 'center',
+            lineHeight: 1.5,
           }}
         >
           {message}
         </p>
+      )}
+      {actionLabel && onAction && (
+        <button
+          type="button"
+          onClick={onAction}
+          style={{
+            padding: '10px 24px',
+            borderRadius: 8,
+            backgroundColor: 'white',
+            color: '#4935a8',
+            fontSize: 14,
+            fontWeight: 700,
+            cursor: 'pointer',
+          }}
+        >
+          {actionLabel}
+        </button>
       )}
     </div>
   );

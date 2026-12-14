@@ -239,11 +239,23 @@ export function MediaViewerModal() {
 
   const activeUrl = active?.url ?? null;
   const activeName = active?.name ?? t('chat.mediaDefault');
-  const activeIsGif = isGifMediaUrl(activeUrl);
+  const activeIsGif = !active?.decryptedLocal && isGifMediaUrl(activeUrl);
   const activeGifStarred = useGifFavoritesStore((s) =>
     activeIsGif && activeUrl ? Boolean(findFavoriteByUrl(s.favorites, activeUrl)) : false,
   );
   const toggleGifFavoriteUrl = useGifFavoritesStore((s) => s.toggleUrl);
+  const accountId = useAuthStore((s) => s.user?.id);
+  const accountToken = useAuthStore((s) => s.token);
+  const accountSyncKey = useAuthStore((s) => s.syncKey);
+  const viewerSession = useRef({ accountId, accountToken, accountSyncKey });
+
+  useEffect(() => {
+    const changed = viewerSession.current.accountId !== accountId
+      || viewerSession.current.accountToken !== accountToken
+      || viewerSession.current.accountSyncKey !== accountSyncKey;
+    viewerSession.current = { accountId, accountToken, accountSyncKey };
+    if (changed && active?.decryptedLocal) close();
+  }, [accountId, accountToken, accountSyncKey, active?.decryptedLocal, close]);
 
   useEffect(() => {
     if (open && activeIsGif) {
@@ -287,7 +299,9 @@ export function MediaViewerModal() {
         const baseName = filenameFromUrl(activeUrl);
         const fileName = mediaKind && !detected ? `${baseName}.${mediaKind === 'video' ? 'mp4' : 'jpg'}` : baseName;
         const destination = new FileSystem.File(FileSystem.Paths.cache, `${Date.now()}-${fileName}`);
-        const downloaded = await FileSystem.File.downloadFileAsync(activeUrl, destination);
+        const downloaded = active?.decryptedLocal
+          ? new FileSystem.File(activeUrl)
+          : await FileSystem.File.downloadFileAsync(activeUrl, destination);
 
         let savedToPhotos = false;
         if (mediaKind) {
@@ -303,9 +317,12 @@ export function MediaViewerModal() {
           if (available) {
             await Sharing.shareAsync(downloaded.uri, {
               dialogTitle: t('chat.saveAttachmentTitle'),
+              mimeType: active?.mime,
             });
-          } else {
+          } else if (!active?.decryptedLocal) {
             await Share.share({ message: downloaded.uri, url: downloaded.uri });
+          } else {
+            throw new Error('Sharing is unavailable');
           }
         }
 
@@ -439,22 +456,24 @@ export function MediaViewerModal() {
                   <ArrowDownToLine size={16} color={theme.colors.text2} />
                   <Text>{t('common.save')}</Text>
                 </Pressable>
-                <Pressable style={styles.menuItem} onPress={onForward}>
-                  <Forward size={16} color={theme.colors.text2} />
-                  <Text>{t('chat.forward')}</Text>
-                </Pressable>
-                <Pressable style={styles.menuItem} onPress={onShare}>
-                  <Share2 size={16} color={theme.colors.text2} />
-                  <Text>{t('settings.share')}</Text>
-                </Pressable>
-                <Pressable style={styles.menuItem} onPress={onOpenInBrowser}>
-                  <ExternalLink size={16} color={theme.colors.text2} />
-                  <Text>{t('chat.openInBrowser')}</Text>
-                </Pressable>
-                <Pressable style={styles.menuItem} onPress={onJumpToMessage}>
-                  <Milestone size={16} color={theme.colors.text2} />
-                  <Text>{t('chat.jumpToMessage')}</Text>
-                </Pressable>
+                {!active?.decryptedLocal && <>
+                  <Pressable style={styles.menuItem} onPress={onForward}>
+                    <Forward size={16} color={theme.colors.text2} />
+                    <Text>{t('chat.forward')}</Text>
+                  </Pressable>
+                  <Pressable style={styles.menuItem} onPress={onShare}>
+                    <Share2 size={16} color={theme.colors.text2} />
+                    <Text>{t('settings.share')}</Text>
+                  </Pressable>
+                  <Pressable style={styles.menuItem} onPress={onOpenInBrowser}>
+                    <ExternalLink size={16} color={theme.colors.text2} />
+                    <Text>{t('chat.openInBrowser')}</Text>
+                  </Pressable>
+                  <Pressable style={styles.menuItem} onPress={onJumpToMessage}>
+                    <Milestone size={16} color={theme.colors.text2} />
+                    <Text>{t('chat.jumpToMessage')}</Text>
+                  </Pressable>
+                </>}
               </View>
             ) : null}
           </>

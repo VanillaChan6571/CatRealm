@@ -7,7 +7,7 @@ interface NoteUnlockDialogProps {
   onClose: () => void;
   noteId: string;
   lockType: 'pin' | '2fa';
-  onUnlocked: (content: PersonalNoteContent, pin?: string) => void;
+  onUnlocked: (content: PersonalNoteContent, credential: string) => void;
 }
 
 export function NoteUnlockDialog({ open, onClose, noteId, lockType, onUnlocked }: NoteUnlockDialogProps) {
@@ -30,7 +30,7 @@ export function NoteUnlockDialog({ open, onClose, noteId, lockType, onUnlocked }
     try {
       const content = await loadNoteContent(noteId, isPIN ? { pin: code } : { totpCode: code });
       if (content) {
-        onUnlocked(content, isPIN ? code : undefined);
+        onUnlocked(content, code);
         setCode('');
       } else {
         setError(isPIN ? 'Incorrect PIN' : 'Invalid code — try again.');

@@ -7,8 +7,9 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { useFocusEffect } from 'expo-router';
-import { ScrollView, StyleSheet, TextInput, View } from 'react-native';
-import { ArrowUpDown, ChevronDown, ChevronRight, Folder, FolderOpen, FolderPlus, MoreHorizontal, X, Trash2, Check } from 'lucide-react-native';
+import { Alert, ScrollView, StyleSheet, TextInput, View } from 'react-native';
+import * as Clipboard from 'expo-clipboard';
+import { ArrowUpDown, ChevronDown, ChevronRight, Copy, Folder, FolderOpen, FolderPlus, MoreHorizontal, X, Trash2, Check } from 'lucide-react-native';
 import { useTranslation } from 'react-i18next';
 import { useTheme } from '@/theme';
 import { Text } from './Text';
@@ -91,6 +92,11 @@ export function ServerListSection({
   // Arrange mode: realms and folders wobble and can be dragged into place, into
   // a folder, or out of one.
   const [arranging, setArranging] = useState(false);
+  const [copiedServerId, setCopiedServerId] = useState<string | null>(null);
+  const copyResetTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  useEffect(() => () => {
+    if (copyResetTimer.current) clearTimeout(copyResetTimer.current);
+  }, []);
   const [drag, setDrag] = useState<{ source: DragSource; target: DropTarget } | null>(null);
   const itemViews = useRef(new Map<string, View>());
   const itemRects = useRef(new Map<string, Rect>());
@@ -105,6 +111,16 @@ export function ServerListSection({
   useFocusEffect(useCallback(() => () => { setEditorState(null); setArranging(false); dragRef.current = null; setDrag(null); }, []));
   const setEditor = (next: typeof editor) => setEditorState(next);
   const closeEditor = () => setEditor(null);
+  const copyServerAddress = async (server: MobileServer) => {
+    try {
+      await Clipboard.setStringAsync(server.url);
+      setCopiedServerId(server.id);
+      if (copyResetTimer.current) clearTimeout(copyResetTimer.current);
+      copyResetTimer.current = setTimeout(() => setCopiedServerId(null), 2500);
+    } catch {
+      Alert.alert(t('common.error'), t('folders.copyAddressFailed'));
+    }
+  };
   const items = useMemo(() => buildServerListItems(servers, serverLayout, serverFolders), [servers, serverLayout, serverFolders]);
   const itemGap = variant === 'panel' ? 10 : 6;
 
@@ -209,9 +225,16 @@ export function ServerListSection({
   const renderServerRow = (server: MobileServer, indented: boolean) => {
     const active = server.id === activeServerId;
     const subtitle = renderSubtitle ? renderSubtitle(server) : (
-      <Text variant="caption" color={theme.colors.text3} numberOfLines={1}>
-        {t('servers.membersOnline', { count: server.membersOnline })}
-      </Text>
+      <View>
+        <Text variant="caption" color={theme.colors.text3} numberOfLines={1}>
+          {t('servers.membersOnline', { count: server.membersOnline })}
+        </Text>
+        {variant === 'panel' ? (
+          <Text variant="caption" color={theme.colors.text3} numberOfLines={1} selectable>
+            {server.url}
+          </Text>
+        ) : null}
+      </View>
     );
     return (
       <View key={server.id} style={[styles.serverRow, {
@@ -234,6 +257,11 @@ export function ServerListSection({
           </View>
         </Pressable>
         {renderTrailing ? renderTrailing(server) : null}
+        {variant === 'panel' ? (
+          <IconBtn icon={copiedServerId === server.id ? Check : Copy} disabled={arranging || !server.url}
+            accessibilityLabel={t(copiedServerId === server.id ? 'folders.addressCopied' : 'folders.copyAddress', { name: server.name })}
+            onPress={() => void copyServerAddress(server)} />
+        ) : null}
         <IconBtn icon={MoreHorizontal} disabled={disabled || arranging}
           accessibilityLabel={t('folders.serverOptions', { name: server.name })}
           onPress={() => setEditor({ type: 'server', server })} />
@@ -356,6 +384,8 @@ export function ServerListSection({
         {editor?.type === 'server' ? (
           <ScrollView keyboardShouldPersistTaps="handled" contentContainerStyle={{ paddingBottom: 24 }}>
             <ManageServerSheet server={editor.server} folders={serverFolders}
+              copied={copiedServerId === editor.server.id}
+              onCopyAddress={() => void copyServerAddress(editor.server)}
               onAddToFolder={(id) => { addServerToFolder(editor.server.id, id); closeEditor(); }}
               onRemoveFromFolder={(id) => { removeServerFromFolder(editor.server.id, id); closeEditor(); }}
               onCreateFolder={() => setEditor({ type: 'create', selected: [editor.server.id] })}
@@ -448,6 +478,8 @@ function ManageServerSheet({
   onRemoveFromFolder,
   onCreateFolder,
   onReorder,
+  copied,
+  onCopyAddress,
 }: {
   server: MobileServer;
   folders: ServerFolder[];
@@ -455,6 +487,8 @@ function ManageServerSheet({
   onRemoveFromFolder: (folderId: string) => void;
   onCreateFolder: () => void;
   onReorder: () => void;
+  copied: boolean;
+  onCopyAddress: () => void;
 }) {
   const theme = useTheme();
   const { t } = useTranslation();
@@ -467,6 +501,16 @@ function ManageServerSheet({
       <Text variant="caption" color={theme.colors.text3} style={{ marginBottom: 4 }}>
         {t('folders.manageServer')}
       </Text>
+
+      <View style={[styles.addressCard, { borderColor: theme.colors.lineSoft, backgroundColor: theme.colors.bgElev2 }]}>
+        <View style={styles.serverText}>
+          <Text variant="caption" color={theme.colors.text3}>{t('folders.realmAddress')}</Text>
+          <Text variant="bodySmall" selectable style={{ flexShrink: 1 }}>{server.url}</Text>
+        </View>
+        <IconBtn icon={copied ? Check : Copy} disabled={!server.url}
+          accessibilityLabel={t(copied ? 'folders.addressCopied' : 'folders.copyAddress', { name: server.name })}
+          onPress={onCopyAddress} />
+      </View>
 
       <View style={[styles.actionList, { borderColor: theme.colors.lineSoft, backgroundColor: theme.colors.bgElev2 }]}>
         <Pressable style={styles.actionBtn} onPress={onCreateFolder}>
@@ -660,6 +704,16 @@ const styles = StyleSheet.create({
     paddingHorizontal: 16,
     paddingTop: 6,
     gap: 10,
+  },
+  addressCard: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+    paddingLeft: 14,
+    paddingRight: 4,
+    paddingVertical: 8,
+    borderWidth: 1,
+    borderRadius: 8,
   },
   actionList: {
     borderRadius: 8,
